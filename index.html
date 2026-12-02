@@ -98,6 +98,17 @@
       <button id="btn-wipe" class="danger">清除本裝置全部資料</button>
     </div>
     <p class="muted small">匯入會取代目前全部資料。CSV 支援舊 App 原始匯出格式與本 App 匯出的格式，匯入 CSV 時帳戶設定維持預設 (初始餘額 0、計入統計)；JSON 支援 Python 匯入器產出與本 App 的全備份，帳戶設定 (初始餘額、是否計入統計) 會一併匯入還原。建議定期匯出 JSON 備份，換手機時用它還原。</p>
+
+    <h2 class="section-title">Google Drive 同步</h2>
+    <p id="sync-status" class="muted">讀取同步狀態中…</p>
+    <div class="data-actions">
+      <button id="btn-sync-connect" class="ghost">連接 Google Drive</button>
+      <button id="btn-sync-now" class="ghost" style="display:none">立即同步</button>
+      <button id="btn-sync-disconnect" class="ghost" style="display:none">中斷連接</button>
+    </div>
+    <div class="field"><label>主要裝置</label>
+      <input type="checkbox" id="sync-primary"> 設為主要裝置 (兩台裝置同時改過又撞在一起時，以主要裝置為準)</div>
+    <p class="muted small">連接後，每次記帳或修改會自動把整本帳存到你 Google Drive 的 App 專屬隱藏資料夾 (appDataFolder，碰不到你 Drive 的其他檔案)，換手機或電腦打開就會抓最新的一份。覆蓋前會先把舊版另存備份，只保留最近 5 份。沒連接、離線或同步失敗時，記帳功能完全不受影響。中斷連接只停止同步，不會刪除雲端或本機的資料。</p>
   </section>
 </main>
 
@@ -172,6 +183,8 @@
 <script src="js/csv.js"></script>
 <script src="js/importer.js"></script>
 <script src="js/db.js"></script>
+<script async defer src="https://accounts.google.com/gsi/client"></script>
+<script src="js/sync.js"></script>
 <script src="js/app.js"></script>
 <script>
 if ('serviceWorker' in navigator) {

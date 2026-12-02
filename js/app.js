@@ -365,7 +365,7 @@
     state.categories.forEach(function (c) { if (c.name === oldName) c.name = name; });
     var changed = [];
     state.transactions.forEach(function (t) { if (t.main_category === oldName) { t.main_category = name; changed.push(t); } });
-    DB.putAll('transactions', changed).then(saveMeta).then(function () { renderAll(); });
+    DB.putAll('transactions', changed).then(saveMeta).then(function () { renderAll(); dataChanged(); });
   }
   // ---------- 帳戶設定 (初始餘額 / 是否計入統計) ----------
   var editingAccount = null;
@@ -389,13 +389,13 @@
       initial_balance: initial,
       include_in_totals: $('a-include').checked
     };
-    DB.setMeta('accountSettings', state.accountSettings).then(function () { closeAccountModal(); renderAll(); });
+    DB.setMeta('accountSettings', state.accountSettings).then(function () { closeAccountModal(); renderAll(); dataChanged(); });
   }
   function addSubCategory(main) {
     var name = prompt('在「' + main + '」底下新增子分類');
     if (!name) return; name = name.trim(); if (!name) return;
     state.categories.forEach(function (c) { if (c.name === main && c.subs.indexOf(name) === -1) c.subs.push(name); });
-    saveMeta().then(renderMore);
+    saveMeta().then(function () { renderMore(); dataChanged(); });
   }
   function renderBudgetEditor() {
     var ym = state.budgetMonth;
@@ -424,7 +424,7 @@
       if (inp.value !== '') cats[inp.dataset.budgetCat] = String(inp.value);
     });
     state.budgets[ym] = { total: $('budget-total').value ? String($('budget-total').value) : '', categories: cats };
-    DB.setMeta('budgets', state.budgets).then(function () { alert('預算已儲存'); renderAll(); });
+    DB.setMeta('budgets', state.budgets).then(function () { alert('預算已儲存'); renderAll(); dataChanged(); });
   }
 
   // ---------- 記帳表單 (modal) ----------
@@ -511,7 +511,7 @@
       state.transactions.push(rec);
     }
     ensureCategory(main, sub); ensureListValue(state.projects, rec.project);
-    DB.put('transactions', rec).then(saveMeta).then(function () { closeModal(); renderAll(); });
+    DB.put('transactions', rec).then(saveMeta).then(function () { closeModal(); renderAll(); dataChanged(); });
   }
   function saveTransfer() {
     var amount = M.parseDecimal($('t-amount').value);
@@ -528,7 +528,7 @@
     if (state.editing && state.editing.kind === 'transfer') {
       state.transfers = state.transfers.map(function (t) { return t.id === rec.id ? rec : t; });
     } else state.transfers.push(rec);
-    DB.put('transfers', rec).then(function () { closeModal(); renderAll(); });
+    DB.put('transfers', rec).then(function () { closeModal(); renderAll(); dataChanged(); });
   }
   function deleteEditing() {
     if (!state.editing) return;
@@ -536,10 +536,10 @@
     var e = state.editing;
     if (e.kind === 'tx') {
       state.transactions = state.transactions.filter(function (t) { return t.id !== e.id; });
-      DB.remove('transactions', e.id).then(function () { closeModal(); renderAll(); });
+      DB.remove('transactions', e.id).then(function () { closeModal(); renderAll(); dataChanged(); });
     } else {
       state.transfers = state.transfers.filter(function (t) { return t.id !== e.id; });
-      DB.remove('transfers', e.id).then(function () { closeModal(); renderAll(); });
+      DB.remove('transfers', e.id).then(function () { closeModal(); renderAll(); dataChanged(); });
     }
   }
 
@@ -551,7 +551,8 @@
     document.body.appendChild(a); a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
   }
-  function applyImported(data, metaOverride) {
+  function applyImported(data, metaOverride, opts) {
+    opts = opts || {};
     var meta = metaOverride || Importer.deriveMeta(data);
     state.transactions = data.transactions; state.transfers = data.transfers;
     state.categories = meta.categories; state.accounts = meta.accounts; state.projects = meta.projects;
@@ -559,9 +560,13 @@
     /* 帳戶設定: JSON 匯入有帶就套用; CSV 匯入 (metaOverride 為 null) 維持預設, 先清空 */
     state.accountSettings = (metaOverride && metaOverride.accountSettings)
       ? normalizeAccountSettings(metaOverride.accountSettings) : {};
-    DB.replaceAll({ transactions: state.transactions, transfers: state.transfers },
+    return DB.replaceAll({ transactions: state.transactions, transfers: state.transfers },
       { categories: state.categories, accounts: state.accounts, projects: state.projects, budgets: state.budgets, accountSettings: state.accountSettings })
-      .then(function () { alert('匯入完成：收支 ' + state.transactions.length + ' 筆，轉帳 ' + state.transfers.length + ' 筆'); renderAll(); });
+      .then(function () {
+        if (!opts.silent) alert('匯入完成：收支 ' + state.transactions.length + ' 筆，轉帳 ' + state.transfers.length + ' 筆');
+        renderAll();
+        if (!opts.remote) dataChanged();
+      });
   }
   function handleImportFile(file) {
     var reader = new FileReader();
@@ -604,15 +609,100 @@
     var csv = CsvUtil.serializeCSV(Importer.LEGACY_HEADERS, rows);
     download('penny101-export-' + todayStr() + '.csv', '﻿' + csv, 'text/csv;charset=utf-8');
   }
-  function exportJSON() {
-    var backup = {
+  /* 全備份 JSON 的唯一組裝點: 匯出備份與 Drive 同步共用同一份格式 */
+  function buildBackupObject() {
+    return {
       app: 'penny101-pwa', version: 1, exported_at: new Date().toISOString(),
       transactions: state.transactions, transfers: state.transfers,
       categories: state.categories, accounts: state.accounts,
       projects: state.projects, budgets: state.budgets,
       account_settings: state.accountSettings
     };
-    download('penny101-backup-' + todayStr() + '.json', JSON.stringify(backup, null, 1), 'application/json;charset=utf-8');
+  }
+  function exportJSON() {
+    download('penny101-backup-' + todayStr() + '.json', JSON.stringify(buildBackupObject(), null, 1), 'application/json;charset=utf-8');
+  }
+
+  // ---------- Google Drive 同步 ----------
+  var sync = null;
+  var syncGisFailed = false;
+  /* 資料異動通知: 已連接 Drive 時由 sync 模組 debounce 自動上傳。
+     套用遠端資料時 (applySyncPayload) 不觸發, 避免來回回圈。 */
+  function dataChanged() { if (sync) sync.markDirty(); }
+  function applySyncPayload(payload) {
+    if (!payload || !Array.isArray(payload.transactions) || !Array.isArray(payload.transfers)) {
+      return Promise.reject(new Error('雲端資料格式不符'));
+    }
+    var meta = null;
+    if (Array.isArray(payload.categories) && Array.isArray(payload.accounts)) {
+      meta = { categories: payload.categories, accounts: payload.accounts, projects: payload.projects || [], budgets: payload.budgets || null };
+    }
+    var acct = payload.account_settings || payload.accountSettings || null;
+    if (acct) {
+      if (!meta) {
+        var derived = Importer.deriveMeta({ transactions: payload.transactions, transfers: payload.transfers });
+        meta = { categories: derived.categories, accounts: derived.accounts, projects: derived.projects, budgets: null };
+      }
+      meta.accountSettings = acct;
+    }
+    return applyImported({ transactions: payload.transactions, transfers: payload.transfers }, meta, { silent: true, remote: true });
+  }
+  function renderSync() {
+    var box = $('sync-status');
+    if (!box) return;
+    var s = sync ? sync.getStatus() : null;
+    var connBtn = $('btn-sync-connect'), nowBtn = $('btn-sync-now'), disBtn = $('btn-sync-disconnect');
+    var primaryBox = $('sync-primary');
+    if (!s) { box.textContent = '同步模組未載入'; return; }
+    if (primaryBox) primaryBox.checked = !!s.isPrimary;
+    var text;
+    if (!s.configured) text = '同步尚未設定 (程式尚未填入 Google Client ID)';
+    else if (syncGisFailed && !s.connected) text = '同步元件載入失敗 (請檢查網路後重新整理；記帳功能不受影響)';
+    else if (!s.connected) text = '未連接';
+    else if (s.needsReconnect) text = '需要重新連接 (Google 授權已過期，點「連接」重新授權)';
+    else {
+      text = '已連接';
+      if (s.lastSyncAt) {
+        text += ' · 上次同步 ' + new Date(s.lastSyncAt).toLocaleString() +
+          ' · 上次來源 ' + (s.lastOriginPrimary ? '主要裝置' : '一般裝置');
+      }
+      if (s.dirty) text += ' · 有未同步的變更';
+    }
+    if (s.note && !s.configured) text = s.note;
+    box.textContent = text;
+    if (connBtn) connBtn.style.display = s.connected ? 'none' : '';
+    if (nowBtn) nowBtn.style.display = s.connected ? '' : 'none';
+    if (disBtn) disBtn.style.display = s.connected ? '' : 'none';
+  }
+  function initSync() {
+    if (!window.DriveSync || !window.DriveSync.create) { renderSync(); return; }
+    sync = window.DriveSync.create({
+      getMeta: DB.getMeta, setMeta: DB.setMeta,
+      collectPayload: buildBackupObject,
+      applyPayload: applySyncPayload,
+      confirmDialog: function (msg) { return window.confirm(msg); },
+      isOnline: function () { return navigator.onLine; },
+      onStatus: renderSync,
+      onApplied: function () { renderAll(); }
+    });
+    $('btn-sync-connect').addEventListener('click', function () { sync.connect(); });
+    $('btn-sync-now').addEventListener('click', function () { sync.syncNow(); });
+    $('btn-sync-disconnect').addEventListener('click', function () {
+      if (confirm('中斷 Google Drive 連接？只會停止同步，雲端與本機資料都不會刪除。')) sync.disconnect();
+    });
+    $('sync-primary').addEventListener('change', function () { sync.setPrimary(this.checked); });
+    window.addEventListener('online', function () { sync.notifyOnline(); });
+    var gisCheck = function () {
+      setTimeout(function () {
+        if (!sync.isGisLoaded()) { syncGisFailed = true; renderSync(); }
+      }, 3000);
+    };
+    if (document.readyState === 'complete') gisCheck();
+    else window.addEventListener('load', gisCheck);
+    sync.init().then(function () {
+      renderSync();
+      if (sync.getStatus().connected) sync.reconcile();
+    }).catch(function () { renderSync(); });
   }
 
   // ---------- 導覽與事件 ----------
@@ -664,12 +754,12 @@
     $('account-modal').addEventListener('click', function (e) { if (e.target === this) closeAccountModal(); });
     $('btn-add-account').addEventListener('click', function () {
       var name = prompt('新增帳戶名稱'); if (!name) return; name = name.trim(); if (!name) return;
-      ensureListValue(state.accounts, name); saveMeta().then(renderAll);
+      ensureListValue(state.accounts, name); saveMeta().then(function () { renderAll(); dataChanged(); });
     });
     $('btn-add-cat').addEventListener('click', function () {
       var name = prompt('新增主分類名稱'); if (!name) return; name = name.trim(); if (!name) return;
       if (!state.categories.some(function (c) { return c.name === name; })) state.categories.push({ name: name, subs: [] });
-      saveMeta().then(renderAll);
+      saveMeta().then(function () { renderAll(); dataChanged(); });
     });
     $('btn-wipe').addEventListener('click', function () {
       if (!confirm('確定清除這台裝置上的全部記帳資料？此動作無法復原 (建議先匯出備份)')) return;
@@ -679,6 +769,7 @@
     loadAll().then(function () {
       state.calSelected = todayStr();
       renderAll();
+      initSync();
     }).catch(function (err) {
       document.body.innerHTML = '<p style="padding:20px">資料庫開啟失敗：' + esc(err.message) + '</p>';
     });
