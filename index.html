@@ -97,7 +97,7 @@
       <button id="btn-export-json" class="ghost">匯出 JSON 全備份</button>
       <button id="btn-wipe" class="danger">清除本裝置全部資料</button>
     </div>
-    <p class="muted small">匯入會取代目前全部資料。CSV 支援舊 App 原始匯出格式與本 App 匯出的格式；JSON 支援 Python 匯入器產出與本 App 的全備份。建議定期匯出 JSON 備份，換手機時用它還原。</p>
+    <p class="muted small">匯入會取代目前全部資料。CSV 支援舊 App 原始匯出格式與本 App 匯出的格式，匯入 CSV 時帳戶設定維持預設 (初始餘額 0、計入統計)；JSON 支援 Python 匯入器產出與本 App 的全備份，帳戶設定 (初始餘額、是否計入統計) 會一併匯入還原。建議定期匯出 JSON 備份，換手機時用它還原。</p>
   </section>
 </main>
 
@@ -110,6 +110,24 @@
   <button id="nav-search">搜尋</button>
   <button id="nav-more">更多</button>
 </nav>
+
+<!-- 帳戶設定 -->
+<div id="account-modal" class="modal" style="display:none">
+  <div class="modal-card">
+    <h2>帳戶設定</h2>
+    <div class="field"><label>帳戶</label><span id="a-name"></span></div>
+    <div class="field"><label>初始餘額 (台幣，可負)</label>
+      <input type="number" id="a-initial" step="0.01" inputmode="decimal" placeholder="0"></div>
+    <div class="field"><label>計入統計</label>
+      <input type="checkbox" id="a-include"> 計入首頁收支、總資產、報表與預算</div>
+    <p class="muted small">帳戶餘額 = 初始餘額 + 全部流水淨額。不計入統計的帳戶，餘額照常顯示，只是不進統計數字。</p>
+    <div class="modal-actions">
+      <span class="spacer"></span>
+      <button id="a-cancel" class="ghost">取消</button>
+      <button id="a-save" class="primary">儲存</button>
+    </div>
+  </div>
+</div>
 
 <!-- 記帳表單 -->
 <div id="record-modal" class="modal" style="display:none">

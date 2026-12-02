@@ -10,6 +10,7 @@
     accounts: [],
     projects: [],
     budgets: {},      // { 'YYYY-MM': { total: '金額字串', categories: {主分類: '金額字串'} } }
+    accountSettings: {}, // { 帳戶名: { initial_balance: '金額字串', include_in_totals: bool } }, 缺漏者用預設 (0, true)
     view: 'home',
     homeMonth: monthStr(new Date()),
     calMonth: monthStr(new Date()),
@@ -41,11 +42,13 @@
     return Promise.all([
       DB.getAll('transactions'), DB.getAll('transfers'),
       DB.getMeta('categories', null), DB.getMeta('accounts', null),
-      DB.getMeta('projects', null), DB.getMeta('budgets', {})
+      DB.getMeta('projects', null), DB.getMeta('budgets', {}),
+      DB.getMeta('accountSettings', {})
     ]).then(function (r) {
       state.transactions = r[0];
       state.transfers = r[1];
       state.budgets = r[5] || {};
+      state.accountSettings = normalizeAccountSettings(r[6] || {});
       if (r[2]) { state.categories = r[2]; state.accounts = r[3] || []; state.projects = r[4] || []; }
       else if (state.transactions.length || state.transfers.length) {
         var meta = Importer.deriveMeta({ transactions: state.transactions, transfers: state.transfers });
@@ -59,9 +62,29 @@
       DB.setMeta('categories', state.categories),
       DB.setMeta('accounts', state.accounts),
       DB.setMeta('projects', state.projects),
-      DB.setMeta('budgets', state.budgets)
+      DB.setMeta('budgets', state.budgets),
+      DB.setMeta('accountSettings', state.accountSettings)
     ]);
   }
+  /* 帳戶設定正規化: 外部格式 (Python 產出 / 本 App 備份) 與內部格式相同,
+     { 帳戶名: { initial_balance: '金額字串', include_in_totals: bool } }。
+     缺漏欄位補預設: 初始餘額 0、計入統計。 */
+  function normalizeAccountSettings(raw) {
+    var out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    Object.keys(raw).forEach(function (name) {
+      var s = raw[name] || {};
+      out[name] = {
+        initial_balance: s.initial_balance === undefined || s.initial_balance === null ? '0' : String(s.initial_balance),
+        include_in_totals: s.include_in_totals !== false
+      };
+    });
+    return out;
+  }
+  function accountSetting(name) {
+    return state.accountSettings[name] || { initial_balance: '0', include_in_totals: true };
+  }
+  function isIncluded(name) { return accountSetting(name).include_in_totals !== false; }
   function isEmpty() { return state.transactions.length === 0 && state.transfers.length === 0; }
 
   // ---------- 計算 ----------
@@ -70,13 +93,20 @@
     return txs.reduce(function (s, t) { return t.type === type ? s + amt(t) : s; }, 0n);
   }
   function accountBalance(name) {
-    var bal = 0n;
+    var bal = M.parseDecimal(accountSetting(name).initial_balance);
     state.transactions.forEach(function (t) { if (t.account === name) bal += t.type === 'income' ? amt(t) : -amt(t); });
     state.transfers.forEach(function (t) {
       if (t.from_account === name) bal -= amt(t);
       if (t.to_account === name) bal += amt(t);
     });
     return bal;
+  }
+  /* 只計入統計的帳戶的收支 (首頁、報表、預算實際數用) */
+  function includedOnly(txs) { return txs.filter(function (t) { return isIncluded(t.account); }); }
+  function monthTxsIncluded(ym) { return includedOnly(monthTxs(ym)); }
+  /* 總資產: 只加總計入統計的帳戶餘額 (含初始餘額) */
+  function totalAssets() {
+    return state.accounts.reduce(function (s, a) { return isIncluded(a) ? s + accountBalance(a) : s; }, 0n);
   }
   function sortedDesc(list) {
     return list.slice().sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
@@ -120,14 +150,17 @@
   function renderHome() {
     var ym = state.homeMonth;
     $('home-month').value = ym;
-    var txs = monthTxs(ym);
+    var txs = monthTxsIncluded(ym);
     var exp = sumBy(txs, 'expense'), inc = sumBy(txs, 'income');
     $('home-summary').innerHTML =
       '<div class="card"><span class="card-label">本月支出</span><span class="card-value exp">' + M.formatDisplay(exp) + '</span></div>' +
       '<div class="card"><span class="card-label">本月收入</span><span class="card-value inc">' + M.formatDisplay(inc) + '</span></div>' +
-      '<div class="card"><span class="card-label">本月結餘</span><span class="card-value">' + M.formatDisplay(inc - exp) + '</span></div>';
+      '<div class="card"><span class="card-label">本月結餘</span><span class="card-value">' + M.formatDisplay(inc - exp) + '</span></div>' +
+      '<div class="card"><span class="card-label">總資產</span><span class="card-value">' + M.formatDisplay(totalAssets()) + '</span></div>';
     $('home-budget').innerHTML = budgetProgressHtml(ym);
-    var list = sortedDesc(txs).slice(0, 50);
+    var guideBtn = $('btn-goto-budget');
+    if (guideBtn) guideBtn.addEventListener('click', function () { state.budgetMonth = ym; switchView('more'); });
+    var list = sortedDesc(monthTxs(ym)).slice(0, 50);
     var trs = sortedDesc(state.transfers.filter(function (t) { return t.date.slice(0, 7) === ym; })).slice(0, 20);
     $('home-list').innerHTML = (list.length || trs.length)
       ? list.map(txItemHtml).join('') + trs.map(transferItemHtml).join('')
@@ -135,16 +168,32 @@
     bindItemClicks($('home-list'));
     $('empty-state').style.display = isEmpty() ? 'block' : 'none';
   }
+  function budgetBarHtml(label, spent, limitStr) {
+    var limit = M.parseDecimal(limitStr);
+    var pct = limit > 0n ? Number(spent * 10000n / limit) / 100 : 0;
+    var over = spent > limit;
+    return '<div class="budget-head"><span>' + esc(label) + '</span>' +
+      '<span>已花 ' + M.formatDisplay(spent) + ' / 預算 ' + M.formatDisplay(limit) +
+      (over ? ' (超支 ' + M.formatDisplay(spent - limit) + ')' : '，剩 ' + M.formatDisplay(limit - spent)) + '</span></div>' +
+      '<div class="bar"><div class="bar-fill' + (over ? ' over' : '') + '" style="width:' + Math.min(100, pct) + '%"></div></div>';
+  }
+  /* 首頁本月預算比較: 總預算 + 有設預算的主分類, 實際支出只計入統計的帳戶 */
   function budgetProgressHtml(ym) {
-    var b = state.budgets[ym];
-    if (!b || !b.total) return '';
-    var spent = sumBy(monthTxs(ym), 'expense');
-    var total = M.parseDecimal(b.total);
-    var pct = total > 0n ? Number(spent * 10000n / total) / 100 : 0;
-    var over = spent > total;
-    return '<div class="budget-box"><div class="budget-head"><span>本月總預算</span>' +
-      '<span>' + M.formatDisplay(spent) + ' / ' + M.formatDisplay(total) + (over ? ' (已超支)' : '，剩 ' + M.formatDisplay(total - spent)) + '</span></div>' +
-      '<div class="bar"><div class="bar-fill' + (over ? ' over' : '') + '" style="width:' + Math.min(100, pct) + '%"></div></div></div>';
+    var b = state.budgets[ym] || { total: '', categories: {} };
+    var catBudgets = Object.keys(b.categories || {}).filter(function (k) { return b.categories[k] !== '' && b.categories[k] !== null && b.categories[k] !== undefined; });
+    if (!b.total && !catBudgets.length) {
+      return '<div class="budget-box"><div class="budget-head"><span>本月預算</span><span class="muted">尚未設定預算</span></div>' +
+        '<p class="muted small">設定每月總預算或分類預算後，這裡會顯示預算與實際支出的比較。</p>' +
+        '<button id="btn-goto-budget" class="ghost">前往設定預算</button></div>';
+    }
+    var txs = monthTxsIncluded(ym);
+    var html = '<div class="budget-box"><h3 class="budget-title">本月預算比較</h3>';
+    if (b.total) html += budgetBarHtml('總預算', sumBy(txs, 'expense'), b.total);
+    catBudgets.sort().forEach(function (cat) {
+      var spent = txs.reduce(function (s, t) { return (t.type === 'expense' && t.main_category === cat) ? s + amt(t) : s; }, 0n);
+      html += '<div class="budget-cat">' + budgetBarHtml(cat, spent, b.categories[cat]) + '</div>';
+    });
+    return html + '</div>';
   }
 
   // ---------- 月曆 ----------
@@ -187,7 +236,7 @@
   function renderReports() {
     var ym = state.reportMonth;
     $('report-month').value = ym;
-    var txs = monthTxs(ym).filter(function (t) { return t.type === 'expense'; });
+    var txs = monthTxsIncluded(ym).filter(function (t) { return t.type === 'expense'; });
     var byCat = new Map();
     txs.forEach(function (t) { byCat.set(t.main_category, (byCat.get(t.main_category) || 0n) + amt(t)); });
     var entries = Array.from(byCat.entries()).sort(function (a, b) { return a[1] < b[1] ? 1 : -1; });
@@ -227,7 +276,7 @@
     var months = [];
     for (var i = 11; i >= 0; i--) months.push(shiftMonth(monthStr(new Date()), -i));
     var data = months.map(function (ym) {
-      var txs = monthTxs(ym);
+      var txs = monthTxsIncluded(ym);
       return { ym: ym, inc: sumBy(txs, 'income'), exp: sumBy(txs, 'expense') };
     });
     var max = 0n;
@@ -280,10 +329,20 @@
 
   // ---------- 更多: 帳戶 / 分類 / 預算 / 資料 ----------
   function renderMore() {
-    $('account-list').innerHTML = state.accounts.map(function (a) {
+    var rows = state.accounts.map(function (a) {
       var bal = accountBalance(a);
-      return '<div class="row-line"><span>' + esc(a) + '</span><span class="' + (bal < 0n ? 'exp' : '') + '">' + M.formatDisplay(bal) + '</span></div>';
-    }).join('') || '<p class="muted">尚無帳戶</p>';
+      var badge = isIncluded(a) ? '' : ' <span class="badge">不計入統計</span>';
+      return '<div class="row-line"><span>' + esc(a) + badge + '</span>' +
+        '<span><span class="' + (bal < 0n ? 'exp' : '') + '">' + M.formatDisplay(bal) + '</span> ' +
+        '<button class="mini" data-acct-setting="' + esc(a) + '">設定</button></span></div>';
+    });
+    if (state.accounts.length) {
+      rows.push('<div class="row-line"><strong>總資產 (僅計入統計的帳戶)</strong><strong>' + M.formatDisplay(totalAssets()) + '</strong></div>');
+    }
+    $('account-list').innerHTML = rows.join('') || '<p class="muted">尚無帳戶</p>';
+    $('account-list').querySelectorAll('[data-acct-setting]').forEach(function (b) {
+      b.addEventListener('click', function () { openAccountModal(b.dataset.acctSetting); });
+    });
     $('category-list').innerHTML = state.categories.map(function (c) {
       return '<div class="cat-block"><div class="row-line"><strong>' + esc(c.name) + '</strong>' +
         '<span><button class="mini" data-rename-cat="' + esc(c.name) + '">改名</button> ' +
@@ -308,6 +367,30 @@
     state.transactions.forEach(function (t) { if (t.main_category === oldName) { t.main_category = name; changed.push(t); } });
     DB.putAll('transactions', changed).then(saveMeta).then(function () { renderAll(); });
   }
+  // ---------- 帳戶設定 (初始餘額 / 是否計入統計) ----------
+  var editingAccount = null;
+  function openAccountModal(name) {
+    editingAccount = name;
+    var s = accountSetting(name);
+    $('a-name').textContent = name;
+    $('a-initial').value = s.initial_balance === '0' ? '' : s.initial_balance;
+    $('a-include').checked = s.include_in_totals !== false;
+    $('account-modal').style.display = 'flex';
+  }
+  function closeAccountModal() { $('account-modal').style.display = 'none'; editingAccount = null; }
+  function saveAccountSettings() {
+    if (!editingAccount) return;
+    var raw = $('a-initial').value.trim();
+    var initial = '0';
+    if (raw !== '') {
+      initial = M.formatDecimal(M.parseDecimal(raw));
+    }
+    state.accountSettings[editingAccount] = {
+      initial_balance: initial,
+      include_in_totals: $('a-include').checked
+    };
+    DB.setMeta('accountSettings', state.accountSettings).then(function () { closeAccountModal(); renderAll(); });
+  }
   function addSubCategory(main) {
     var name = prompt('在「' + main + '」底下新增子分類');
     if (!name) return; name = name.trim(); if (!name) return;
@@ -319,7 +402,7 @@
     $('budget-month').value = ym;
     var b = state.budgets[ym] || { total: '', categories: {} };
     $('budget-total').value = b.total || '';
-    var txs = monthTxs(ym);
+    var txs = monthTxsIncluded(ym);
     $('budget-cats').innerHTML = state.categories.map(function (c) {
       var spent = txs.reduce(function (s, t) { return (t.type === 'expense' && t.main_category === c.name) ? s + amt(t) : s; }, 0n);
       var limit = (b.categories || {})[c.name] || '';
@@ -473,8 +556,11 @@
     state.transactions = data.transactions; state.transfers = data.transfers;
     state.categories = meta.categories; state.accounts = meta.accounts; state.projects = meta.projects;
     if (metaOverride && metaOverride.budgets) state.budgets = metaOverride.budgets;
+    /* 帳戶設定: JSON 匯入有帶就套用; CSV 匯入 (metaOverride 為 null) 維持預設, 先清空 */
+    state.accountSettings = (metaOverride && metaOverride.accountSettings)
+      ? normalizeAccountSettings(metaOverride.accountSettings) : {};
     DB.replaceAll({ transactions: state.transactions, transfers: state.transfers },
-      { categories: state.categories, accounts: state.accounts, projects: state.projects, budgets: state.budgets })
+      { categories: state.categories, accounts: state.accounts, projects: state.projects, budgets: state.budgets, accountSettings: state.accountSettings })
       .then(function () { alert('匯入完成：收支 ' + state.transactions.length + ' 筆，轉帳 ' + state.transfers.length + ' 筆'); renderAll(); });
   }
   function handleImportFile(file) {
@@ -489,6 +575,15 @@
             var meta = null;
             if (Array.isArray(json.categories) && Array.isArray(json.accounts)) {
               meta = { categories: json.categories, accounts: json.accounts, projects: json.projects || [], budgets: json.budgets || null };
+            }
+            /* Python 產出與本 App 備份都用 account_settings 欄位; 舊備份可能用 accountSettings */
+            var acctSettings = json.account_settings || json.accountSettings || null;
+            if (acctSettings) {
+              if (!meta) {
+                var derived = Importer.deriveMeta({ transactions: json.transactions, transfers: json.transfers });
+                meta = { categories: derived.categories, accounts: derived.accounts, projects: derived.projects, budgets: null };
+              }
+              meta.accountSettings = acctSettings;
             }
             applyImported({ transactions: json.transactions, transfers: json.transfers }, meta);
             return;
@@ -514,7 +609,8 @@
       app: 'penny101-pwa', version: 1, exported_at: new Date().toISOString(),
       transactions: state.transactions, transfers: state.transfers,
       categories: state.categories, accounts: state.accounts,
-      projects: state.projects, budgets: state.budgets
+      projects: state.projects, budgets: state.budgets,
+      account_settings: state.accountSettings
     };
     download('penny101-backup-' + todayStr() + '.json', JSON.stringify(backup, null, 1), 'application/json;charset=utf-8');
   }
@@ -563,6 +659,9 @@
     $('btn-export-csv').addEventListener('click', exportCSV);
     $('btn-export-json').addEventListener('click', exportJSON);
     $('btn-save-budget').addEventListener('click', saveBudgets);
+    $('a-save').addEventListener('click', saveAccountSettings);
+    $('a-cancel').addEventListener('click', closeAccountModal);
+    $('account-modal').addEventListener('click', function (e) { if (e.target === this) closeAccountModal(); });
     $('btn-add-account').addEventListener('click', function () {
       var name = prompt('新增帳戶名稱'); if (!name) return; name = name.trim(); if (!name) return;
       ensureListValue(state.accounts, name); saveMeta().then(renderAll);
@@ -574,7 +673,7 @@
     });
     $('btn-wipe').addEventListener('click', function () {
       if (!confirm('確定清除這台裝置上的全部記帳資料？此動作無法復原 (建議先匯出備份)')) return;
-      DB.replaceAll({ transactions: [], transfers: [] }, { categories: [], accounts: [], projects: [], budgets: {} }).then(function () { location.reload(); });
+      DB.replaceAll({ transactions: [], transfers: [] }, { categories: [], accounts: [], projects: [], budgets: {}, accountSettings: {} }).then(function () { location.reload(); });
     });
     window.addEventListener('resize', function () { if (state.view === 'reports') drawTrend(); });
     loadAll().then(function () {
