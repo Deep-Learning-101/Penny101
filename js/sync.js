@@ -27,7 +27,7 @@
     var tokenExp = 0;
     var timer = null;
     var st = {
-      configured: clientId !== '325390798649-vkankd7922bkbcmmmfjj4l6mf4lh3j09.apps.googleusercontent.com' && !!clientId,
+      configured: !!clientId && clientId.length > 20,
       connected: false,
       needsReconnect: false,
       isPrimary: false,
