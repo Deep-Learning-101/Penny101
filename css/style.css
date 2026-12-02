@@ -69,6 +69,9 @@ button { font: inherit; cursor: pointer; }
 .bar { height: 8px; background: #eeeeee; border-radius: 4px; margin-top: 8px; overflow: hidden; }
 .bar-fill { height: 100%; background: var(--green); border-radius: 4px; }
 .bar-fill.over { background: var(--red); }
+.budget-title { margin: 0 0 10px; font-size: 15px; }
+.budget-cat { margin-top: 12px; }
+.field input[type="checkbox"] { width: auto; }
 .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
 .cal-head { text-align: center; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .cal-cell {
