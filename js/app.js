@@ -1,0 +1,588 @@
+/* 主程式: 快速記帳、月曆、報表、搜尋、帳戶、分類、預算、匯入匯出。
+   資料全部存在 IndexedDB, 本程式不連任何伺服器。 */
+(function () {
+  'use strict';
+  var M = window.Money;
+  var state = {
+    transactions: [],
+    transfers: [],
+    categories: [],   // [{name, subs:[]}]
+    accounts: [],
+    projects: [],
+    budgets: {},      // { 'YYYY-MM': { total: '金額字串', categories: {主分類: '金額字串'} } }
+    view: 'home',
+    homeMonth: monthStr(new Date()),
+    calMonth: monthStr(new Date()),
+    calSelected: null,
+    reportMonth: monthStr(new Date()),
+    budgetMonth: monthStr(new Date()),
+    editing: null     // {kind:'tx'|'transfer', id}
+  };
+
+  // ---------- 日期工具 (一律本地日期, 不用 UTC 換算) ----------
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function dateStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function monthStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
+  function todayStr() { return dateStr(new Date()); }
+  function shiftMonth(ym, delta) {
+    var p = ym.split('-'); var d = new Date(Number(p[0]), Number(p[1]) - 1 + delta, 1);
+    return monthStr(d);
+  }
+  function esc(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function $(id) { return document.getElementById(id); }
+  function amt(t) { return M.parseDecimal(t.amount_twd); }
+
+  // ---------- 資料載入 ----------
+  function loadAll() {
+    return Promise.all([
+      DB.getAll('transactions'), DB.getAll('transfers'),
+      DB.getMeta('categories', null), DB.getMeta('accounts', null),
+      DB.getMeta('projects', null), DB.getMeta('budgets', {})
+    ]).then(function (r) {
+      state.transactions = r[0];
+      state.transfers = r[1];
+      state.budgets = r[5] || {};
+      if (r[2]) { state.categories = r[2]; state.accounts = r[3] || []; state.projects = r[4] || []; }
+      else if (state.transactions.length || state.transfers.length) {
+        var meta = Importer.deriveMeta({ transactions: state.transactions, transfers: state.transfers });
+        state.categories = meta.categories; state.accounts = meta.accounts; state.projects = meta.projects;
+        return saveMeta();
+      }
+    });
+  }
+  function saveMeta() {
+    return Promise.all([
+      DB.setMeta('categories', state.categories),
+      DB.setMeta('accounts', state.accounts),
+      DB.setMeta('projects', state.projects),
+      DB.setMeta('budgets', state.budgets)
+    ]);
+  }
+  function isEmpty() { return state.transactions.length === 0 && state.transfers.length === 0; }
+
+  // ---------- 計算 ----------
+  function monthTxs(ym) { return state.transactions.filter(function (t) { return t.date.slice(0, 7) === ym; }); }
+  function sumBy(txs, type) {
+    return txs.reduce(function (s, t) { return t.type === type ? s + amt(t) : s; }, 0n);
+  }
+  function accountBalance(name) {
+    var bal = 0n;
+    state.transactions.forEach(function (t) { if (t.account === name) bal += t.type === 'income' ? amt(t) : -amt(t); });
+    state.transfers.forEach(function (t) {
+      if (t.from_account === name) bal -= amt(t);
+      if (t.to_account === name) bal += amt(t);
+    });
+    return bal;
+  }
+  function sortedDesc(list) {
+    return list.slice().sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+  }
+
+  // ---------- 共用渲染 ----------
+  function txItemHtml(t) {
+    var sign = t.type === 'income' ? '+' : '-';
+    var cls = t.type === 'income' ? 'inc' : 'exp';
+    var cat = esc(t.main_category) + (t.sub_category ? ' / ' + esc(t.sub_category) : '');
+    var badges = '';
+    if (t.abnormal) badges += ' <span class="badge">異常轉帳資料</span>';
+    if (t.transfer_fee_of) badges += ' <span class="badge">轉帳手續費</span>';
+    return '<button class="item" data-edit-tx="' + esc(t.id) + '">' +
+      '<span class="item-main"><span class="item-cat">' + cat + badges + '</span>' +
+      '<span class="item-sub">' + esc(t.date) + ' · ' + esc(t.account) + (t.note ? ' · ' + esc(t.note) : '') + '</span></span>' +
+      '<span class="item-amt ' + cls + '">' + sign + M.formatDisplay(amt(t)) + '</span></button>';
+  }
+  function transferItemHtml(t) {
+    return '<button class="item" data-edit-transfer="' + esc(t.id) + '">' +
+      '<span class="item-main"><span class="item-cat">轉帳</span>' +
+      '<span class="item-sub">' + esc(t.date) + ' · ' + esc(t.from_account) + ' → ' + esc(t.to_account) + (t.note ? ' · ' + esc(t.note) : '') + '</span></span>' +
+      '<span class="item-amt">' + M.formatDisplay(amt(t)) + '</span></button>';
+  }
+  function bindItemClicks(root) {
+    root.querySelectorAll('[data-edit-tx]').forEach(function (b) {
+      b.addEventListener('click', function () { openTxModal(state.transactions.find(function (t) { return t.id === b.dataset.editTx; })); });
+    });
+    root.querySelectorAll('[data-edit-transfer]').forEach(function (b) {
+      b.addEventListener('click', function () { openTransferModal(state.transfers.find(function (t) { return t.id === b.dataset.editTransfer; })); });
+    });
+  }
+  function dayDetailHtml(date) {
+    var txs = sortedDesc(state.transactions.filter(function (t) { return t.date === date; }));
+    var trs = state.transfers.filter(function (t) { return t.date === date; });
+    if (!txs.length && !trs.length) return '<p class="muted">' + esc(date) + ' 沒有紀錄</p>';
+    return '<h3>' + esc(date) + '</h3>' + txs.map(txItemHtml).join('') + trs.map(transferItemHtml).join('');
+  }
+
+  // ---------- 首頁 ----------
+  function renderHome() {
+    var ym = state.homeMonth;
+    $('home-month').value = ym;
+    var txs = monthTxs(ym);
+    var exp = sumBy(txs, 'expense'), inc = sumBy(txs, 'income');
+    $('home-summary').innerHTML =
+      '<div class="card"><span class="card-label">本月支出</span><span class="card-value exp">' + M.formatDisplay(exp) + '</span></div>' +
+      '<div class="card"><span class="card-label">本月收入</span><span class="card-value inc">' + M.formatDisplay(inc) + '</span></div>' +
+      '<div class="card"><span class="card-label">本月結餘</span><span class="card-value">' + M.formatDisplay(inc - exp) + '</span></div>';
+    $('home-budget').innerHTML = budgetProgressHtml(ym);
+    var list = sortedDesc(txs).slice(0, 50);
+    var trs = sortedDesc(state.transfers.filter(function (t) { return t.date.slice(0, 7) === ym; })).slice(0, 20);
+    $('home-list').innerHTML = (list.length || trs.length)
+      ? list.map(txItemHtml).join('') + trs.map(transferItemHtml).join('')
+      : '<p class="muted">這個月還沒有紀錄</p>';
+    bindItemClicks($('home-list'));
+    $('empty-state').style.display = isEmpty() ? 'block' : 'none';
+  }
+  function budgetProgressHtml(ym) {
+    var b = state.budgets[ym];
+    if (!b || !b.total) return '';
+    var spent = sumBy(monthTxs(ym), 'expense');
+    var total = M.parseDecimal(b.total);
+    var pct = total > 0n ? Number(spent * 10000n / total) / 100 : 0;
+    var over = spent > total;
+    return '<div class="budget-box"><div class="budget-head"><span>本月總預算</span>' +
+      '<span>' + M.formatDisplay(spent) + ' / ' + M.formatDisplay(total) + (over ? ' (已超支)' : '，剩 ' + M.formatDisplay(total - spent)) + '</span></div>' +
+      '<div class="bar"><div class="bar-fill' + (over ? ' over' : '') + '" style="width:' + Math.min(100, pct) + '%"></div></div></div>';
+  }
+
+  // ---------- 月曆 ----------
+  function renderCalendar() {
+    var ym = state.calMonth;
+    $('cal-month').value = ym;
+    var p = ym.split('-'); var year = Number(p[0]), mon = Number(p[1]) - 1;
+    var first = new Date(year, mon, 1);
+    var startDay = first.getDay();
+    var days = new Date(year, mon + 1, 0).getDate();
+    var byDay = {};
+    state.transactions.forEach(function (t) {
+      if (t.date.slice(0, 7) !== ym) return;
+      var d = t.date; byDay[d] = byDay[d] || { exp: 0n, inc: 0n };
+      byDay[d][t.type === 'income' ? 'inc' : 'exp'] += amt(t);
+    });
+    var cells = '';
+    ['日', '一', '二', '三', '四', '五', '六'].forEach(function (w) { cells += '<div class="cal-head">' + w + '</div>'; });
+    for (var i = 0; i < startDay; i++) cells += '<div class="cal-cell empty"></div>';
+    for (var d = 1; d <= days; d++) {
+      var ds = ym + '-' + pad(d);
+      var s = byDay[ds];
+      cells += '<button class="cal-cell' + (ds === state.calSelected ? ' selected' : '') + '" data-day="' + ds + '">' +
+        '<span class="cal-day">' + d + '</span>' +
+        (s ? '<span class="cal-exp">' + M.formatDisplay(s.exp) + '</span><span class="cal-inc">' + M.formatDisplay(s.inc) + '</span>' : '') +
+        '</button>';
+    }
+    $('cal-grid').innerHTML = cells;
+    $('cal-grid').querySelectorAll('[data-day]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.calSelected = b.dataset.day;
+        renderCalendar();
+      });
+    });
+    $('cal-detail').innerHTML = state.calSelected && state.calSelected.slice(0, 7) === ym ? dayDetailHtml(state.calSelected) : '<p class="muted">點任一天看當日明細</p>';
+    bindItemClicks($('cal-detail'));
+  }
+
+  // ---------- 報表 ----------
+  function renderReports() {
+    var ym = state.reportMonth;
+    $('report-month').value = ym;
+    var txs = monthTxs(ym).filter(function (t) { return t.type === 'expense'; });
+    var byCat = new Map();
+    txs.forEach(function (t) { byCat.set(t.main_category, (byCat.get(t.main_category) || 0n) + amt(t)); });
+    var entries = Array.from(byCat.entries()).sort(function (a, b) { return a[1] < b[1] ? 1 : -1; });
+    var total = entries.reduce(function (s, e) { return s + e[1]; }, 0n);
+    $('report-pie').innerHTML = donutSvg(entries, total);
+    $('report-legend').innerHTML = entries.length ? entries.map(function (e, i) {
+      var pct = total > 0n ? (Number(e[1] * 10000n / total) / 100).toFixed(1) : '0.0';
+      return '<div class="legend-row"><span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' +
+        '<span class="legend-name">' + esc(e[0]) + '</span><span>' + M.formatDisplay(e[1]) + ' (' + pct + '%)</span></div>';
+    }).join('') : '<p class="muted">這個月沒有支出</p>';
+    drawTrend();
+  }
+  var COLORS = ['#2e7d32', '#1565c0', '#ef6c00', '#6a1b9a', '#c62828', '#00838f', '#558b2f', '#4527a0', '#ad1457', '#37474f', '#827717', '#0277bd'];
+  function donutSvg(entries, total) {
+    if (!entries.length || total === 0n) return '<p class="muted">沒有資料</p>';
+    var cx = 100, cy = 100, r = 80, inner = 48;
+    var acc = 0n; var paths = '';
+    entries.forEach(function (e, i) {
+      var start = Number(acc) / Number(total) * Math.PI * 2 - Math.PI / 2;
+      acc += e[1];
+      var end = Number(acc) / Number(total) * Math.PI * 2 - Math.PI / 2;
+      if (entries.length === 1) end = start + Math.PI * 2 - 0.001;
+      var large = (end - start) > Math.PI ? 1 : 0;
+      var x1 = cx + r * Math.cos(start), y1 = cy + r * Math.sin(start);
+      var x2 = cx + r * Math.cos(end), y2 = cy + r * Math.sin(end);
+      var x3 = cx + inner * Math.cos(end), y3 = cy + inner * Math.sin(end);
+      var x4 = cx + inner * Math.cos(start), y4 = cy + inner * Math.sin(start);
+      paths += '<path d="M' + x1 + ' ' + y1 + ' A' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x2 + ' ' + y2 +
+        ' L' + x3 + ' ' + y3 + ' A' + inner + ' ' + inner + ' 0 ' + large + ' 0 ' + x4 + ' ' + y4 + ' Z" fill="' + COLORS[i % COLORS.length] + '"></path>';
+    });
+    return '<svg viewBox="0 0 200 200" class="donut">' + paths +
+      '<text x="100" y="96" text-anchor="middle" class="donut-label">本月支出</text>' +
+      '<text x="100" y="116" text-anchor="middle" class="donut-value">' + M.formatDisplay(total) + '</text></svg>';
+  }
+  function drawTrend() {
+    var canvas = $('trend-canvas');
+    var months = [];
+    for (var i = 11; i >= 0; i--) months.push(shiftMonth(monthStr(new Date()), -i));
+    var data = months.map(function (ym) {
+      var txs = monthTxs(ym);
+      return { ym: ym, inc: sumBy(txs, 'income'), exp: sumBy(txs, 'expense') };
+    });
+    var max = 0n;
+    data.forEach(function (d) { if (d.inc > max) max = d.inc; if (d.exp > max) max = d.exp; });
+    var w = canvas.clientWidth || 640, h = 220, dpr = window.devicePixelRatio || 1;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    var ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+    if (max === 0n) { ctx.fillStyle = '#666'; ctx.font = '13px sans-serif'; ctx.fillText('近 12 個月沒有資料', 12, 24); return; }
+    var groupW = w / 12, barW = Math.min(14, groupW / 3);
+    data.forEach(function (d, i) {
+      var ih = Number(d.inc * 10000n / max) / 10000 * (h - 40);
+      var eh = Number(d.exp * 10000n / max) / 10000 * (h - 40);
+      var x = i * groupW + groupW / 2;
+      ctx.fillStyle = '#2e7d32'; ctx.fillRect(x - barW - 1, h - 20 - ih, barW, ih);
+      ctx.fillStyle = '#c62828'; ctx.fillRect(x + 1, h - 20 - eh, barW, eh);
+      ctx.fillStyle = '#666'; ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(d.ym.slice(5), x, h - 6);
+    });
+    ctx.textAlign = 'left'; ctx.fillStyle = '#2e7d32'; ctx.fillText('■ 收入', 8, 14);
+    ctx.fillStyle = '#c62828'; ctx.fillText('■ 支出', 58, 14);
+  }
+
+  // ---------- 搜尋 ----------
+  function renderSearch() {
+    var kw = $('search-kw').value.trim();
+    var from = $('search-from').value, to = $('search-to').value;
+    var type = $('search-type').value, cat = $('search-cat').value, acc = $('search-account').value;
+    var results = state.transactions.filter(function (t) {
+      if (from && t.date < from) return false;
+      if (to && t.date > to) return false;
+      if (type && t.type !== type) return false;
+      if (cat && t.main_category !== cat) return false;
+      if (acc && t.account !== acc) return false;
+      if (kw) {
+        var hay = (t.note || '') + ' ' + t.main_category + ' ' + (t.sub_category || '') + ' ' + t.account + ' ' + (t.project || '');
+        if (hay.indexOf(kw) === -1) return false;
+      }
+      return true;
+    });
+    var exp = sumBy(results, 'expense'), inc = sumBy(results, 'income');
+    $('search-count').textContent = '共 ' + results.length + ' 筆，支出 ' + M.formatDisplay(exp) + '，收入 ' + M.formatDisplay(inc);
+    $('search-list').innerHTML = sortedDesc(results).slice(0, 200).map(txItemHtml).join('') || '<p class="muted">沒有符合的紀錄</p>';
+    bindItemClicks($('search-list'));
+  }
+  function fillFilterSelects() {
+    $('search-cat').innerHTML = '<option value="">全部分類</option>' + state.categories.map(function (c) { return '<option>' + esc(c.name) + '</option>'; }).join('');
+    $('search-account').innerHTML = '<option value="">全部帳戶</option>' + state.accounts.map(function (a) { return '<option>' + esc(a) + '</option>'; }).join('');
+  }
+
+  // ---------- 更多: 帳戶 / 分類 / 預算 / 資料 ----------
+  function renderMore() {
+    $('account-list').innerHTML = state.accounts.map(function (a) {
+      var bal = accountBalance(a);
+      return '<div class="row-line"><span>' + esc(a) + '</span><span class="' + (bal < 0n ? 'exp' : '') + '">' + M.formatDisplay(bal) + '</span></div>';
+    }).join('') || '<p class="muted">尚無帳戶</p>';
+    $('category-list').innerHTML = state.categories.map(function (c) {
+      return '<div class="cat-block"><div class="row-line"><strong>' + esc(c.name) + '</strong>' +
+        '<span><button class="mini" data-rename-cat="' + esc(c.name) + '">改名</button> ' +
+        '<button class="mini" data-add-sub="' + esc(c.name) + '">加子分類</button></span></div>' +
+        '<div class="muted small">' + c.subs.map(esc).join('、') + '</div></div>';
+    }).join('');
+    $('category-list').querySelectorAll('[data-rename-cat]').forEach(function (b) {
+      b.addEventListener('click', function () { renameCategory(b.dataset.renameCat); });
+    });
+    $('category-list').querySelectorAll('[data-add-sub]').forEach(function (b) {
+      b.addEventListener('click', function () { addSubCategory(b.dataset.addSub); });
+    });
+    renderBudgetEditor();
+  }
+  function renameCategory(oldName) {
+    var name = prompt('主分類「' + oldName + '」改名為', oldName);
+    if (!name || name === oldName) return;
+    name = name.trim(); if (!name) return;
+    if (state.categories.some(function (c) { return c.name === name; })) { alert('已有同名分類'); return; }
+    state.categories.forEach(function (c) { if (c.name === oldName) c.name = name; });
+    var changed = [];
+    state.transactions.forEach(function (t) { if (t.main_category === oldName) { t.main_category = name; changed.push(t); } });
+    DB.putAll('transactions', changed).then(saveMeta).then(function () { renderAll(); });
+  }
+  function addSubCategory(main) {
+    var name = prompt('在「' + main + '」底下新增子分類');
+    if (!name) return; name = name.trim(); if (!name) return;
+    state.categories.forEach(function (c) { if (c.name === main && c.subs.indexOf(name) === -1) c.subs.push(name); });
+    saveMeta().then(renderMore);
+  }
+  function renderBudgetEditor() {
+    var ym = state.budgetMonth;
+    $('budget-month').value = ym;
+    var b = state.budgets[ym] || { total: '', categories: {} };
+    $('budget-total').value = b.total || '';
+    var txs = monthTxs(ym);
+    $('budget-cats').innerHTML = state.categories.map(function (c) {
+      var spent = txs.reduce(function (s, t) { return (t.type === 'expense' && t.main_category === c.name) ? s + amt(t) : s; }, 0n);
+      var limit = (b.categories || {})[c.name] || '';
+      var html = '<div class="budget-row"><label>' + esc(c.name) + '</label>' +
+        '<input type="number" min="0" step="1" data-budget-cat="' + esc(c.name) + '" value="' + esc(limit) + '" placeholder="未設定">' +
+        '<span class="small muted">已用 ' + M.formatDisplay(spent) + '</span></div>';
+      if (limit) {
+        var lv = M.parseDecimal(limit);
+        var pct = lv > 0n ? Math.min(100, Number(spent * 10000n / lv) / 100) : 0;
+        html += '<div class="bar"><div class="bar-fill' + (spent > lv ? ' over' : '') + '" style="width:' + pct + '%"></div></div>';
+      }
+      return html;
+    }).join('');
+  }
+  function saveBudgets() {
+    var ym = state.budgetMonth;
+    var cats = {};
+    document.querySelectorAll('[data-budget-cat]').forEach(function (inp) {
+      if (inp.value !== '') cats[inp.dataset.budgetCat] = String(inp.value);
+    });
+    state.budgets[ym] = { total: $('budget-total').value ? String($('budget-total').value) : '', categories: cats };
+    DB.setMeta('budgets', state.budgets).then(function () { alert('預算已儲存'); renderAll(); });
+  }
+
+  // ---------- 記帳表單 (modal) ----------
+  function fillFormSelects() {
+    $('f-main').innerHTML = state.categories.map(function (c) { return '<option>' + esc(c.name) + '</option>'; }).join('');
+    $('f-account').innerHTML = state.accounts.map(function (a) { return '<option>' + esc(a) + '</option>'; }).join('');
+    $('t-from').innerHTML = $('f-account').innerHTML;
+    $('t-to').innerHTML = $('f-account').innerHTML;
+    $('project-list').innerHTML = state.projects.map(function (p) { return '<option value="' + esc(p) + '">'; }).join('');
+    updateSubList();
+  }
+  function updateSubList() {
+    var main = $('f-main').value;
+    var cat = state.categories.find(function (c) { return c.name === main; });
+    $('sub-list').innerHTML = (cat ? cat.subs : []).map(function (s) { return '<option value="' + esc(s) + '">'; }).join('');
+  }
+  function switchFormTab(kind) {
+    $('tab-tx').classList.toggle('active', kind === 'tx');
+    $('tab-transfer').classList.toggle('active', kind === 'transfer');
+    $('form-tx').style.display = kind === 'tx' ? 'block' : 'none';
+    $('form-transfer').style.display = kind === 'transfer' ? 'block' : 'none';
+  }
+  function openTxModal(t) {
+    fillFormSelects();
+    state.editing = t ? { kind: 'tx', id: t.id } : null;
+    $('modal-title').textContent = t ? '編輯紀錄' : '快速記帳';
+    $('f-type').value = t ? t.type : 'expense';
+    $('f-amount').value = t ? t.amount_twd : '';
+    $('f-date').value = t ? t.date : todayStr();
+    if (t && state.categories.some(function (c) { return c.name === t.main_category; })) $('f-main').value = t.main_category;
+    updateSubList();
+    $('f-sub').value = t ? (t.sub_category || '') : '';
+    if (t) $('f-account').value = t.account;
+    $('f-project').value = t ? (t.project || '') : (state.projects.indexOf('每月開銷') >= 0 ? '每月開銷' : '');
+    $('f-note').value = t ? (t.note || '') : '';
+    $('f-delete').style.display = t ? 'inline-block' : 'none';
+    switchFormTab('tx');
+    $('record-modal').style.display = 'flex';
+    setTimeout(function () { $('f-amount').focus(); }, 50);
+  }
+  function openTransferModal(t) {
+    fillFormSelects();
+    state.editing = t ? { kind: 'transfer', id: t.id } : null;
+    $('modal-title').textContent = t ? '編輯轉帳' : '新增轉帳';
+    $('t-amount').value = t ? t.amount_twd : '';
+    $('t-date').value = t ? t.date : todayStr();
+    if (t) { $('t-from').value = t.from_account; $('t-to').value = t.to_account; }
+    $('t-note').value = t ? (t.note || '') : '';
+    $('f-delete').style.display = t ? 'inline-block' : 'none';
+    switchFormTab('transfer');
+    $('record-modal').style.display = 'flex';
+  }
+  function closeModal() { $('record-modal').style.display = 'none'; state.editing = null; }
+  function newId(prefix) { return prefix + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36); }
+  function ensureCategory(main, sub) {
+    var cat = state.categories.find(function (c) { return c.name === main; });
+    if (!cat) { cat = { name: main, subs: [] }; state.categories.push(cat); }
+    if (sub && cat.subs.indexOf(sub) === -1) cat.subs.push(sub);
+  }
+  function ensureListValue(list, v) { if (v && list.indexOf(v) === -1) list.push(v); }
+  function saveTx() {
+    var amount = M.parseDecimal($('f-amount').value);
+    if (amount <= 0n) { alert('請輸入大於 0 的金額'); return; }
+    var main = $('f-main').value, sub = $('f-sub').value.trim();
+    var rec = {
+      id: state.editing && state.editing.kind === 'tx' ? state.editing.id : newId('U'),
+      type: $('f-type').value,
+      date: $('f-date').value || todayStr(),
+      main_category: main,
+      sub_category: sub,
+      account: $('f-account').value,
+      project: $('f-project').value.trim(),
+      amount_twd: M.formatDecimal(amount),
+      currency_amount: M.formatDecimal(amount),
+      fx_rate: '1.0', address: '', invoice_no: '',
+      note: $('f-note').value.trim(),
+      abnormal: false
+    };
+    if (state.editing && state.editing.kind === 'tx') {
+      var old = state.transactions.find(function (t) { return t.id === rec.id; });
+      if (old) { rec.abnormal = !!old.abnormal; rec.address = old.address || ''; rec.invoice_no = old.invoice_no || ''; if (old.transfer_fee_of) rec.transfer_fee_of = old.transfer_fee_of; }
+      state.transactions = state.transactions.map(function (t) { return t.id === rec.id ? rec : t; });
+    } else {
+      state.transactions.push(rec);
+    }
+    ensureCategory(main, sub); ensureListValue(state.projects, rec.project);
+    DB.put('transactions', rec).then(saveMeta).then(function () { closeModal(); renderAll(); });
+  }
+  function saveTransfer() {
+    var amount = M.parseDecimal($('t-amount').value);
+    if (amount <= 0n) { alert('請輸入大於 0 的金額'); return; }
+    if ($('t-from').value === $('t-to').value) { alert('轉出與轉入帳戶不能相同'); return; }
+    var rec = {
+      id: state.editing && state.editing.kind === 'transfer' ? state.editing.id : newId('V'),
+      date: $('t-date').value || todayStr(),
+      from_account: $('t-from').value,
+      to_account: $('t-to').value,
+      amount_twd: M.formatDecimal(amount),
+      project: '', note: $('t-note').value.trim()
+    };
+    if (state.editing && state.editing.kind === 'transfer') {
+      state.transfers = state.transfers.map(function (t) { return t.id === rec.id ? rec : t; });
+    } else state.transfers.push(rec);
+    DB.put('transfers', rec).then(function () { closeModal(); renderAll(); });
+  }
+  function deleteEditing() {
+    if (!state.editing) return;
+    if (!confirm('確定刪除這筆紀錄？')) return;
+    var e = state.editing;
+    if (e.kind === 'tx') {
+      state.transactions = state.transactions.filter(function (t) { return t.id !== e.id; });
+      DB.remove('transactions', e.id).then(function () { closeModal(); renderAll(); });
+    } else {
+      state.transfers = state.transfers.filter(function (t) { return t.id !== e.id; });
+      DB.remove('transfers', e.id).then(function () { closeModal(); renderAll(); });
+    }
+  }
+
+  // ---------- 匯入 / 匯出 ----------
+  function download(name, text, mime) {
+    var blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
+  }
+  function applyImported(data, metaOverride) {
+    var meta = metaOverride || Importer.deriveMeta(data);
+    state.transactions = data.transactions; state.transfers = data.transfers;
+    state.categories = meta.categories; state.accounts = meta.accounts; state.projects = meta.projects;
+    if (metaOverride && metaOverride.budgets) state.budgets = metaOverride.budgets;
+    DB.replaceAll({ transactions: state.transactions, transfers: state.transfers },
+      { categories: state.categories, accounts: state.accounts, projects: state.projects, budgets: state.budgets })
+      .then(function () { alert('匯入完成：收支 ' + state.transactions.length + ' 筆，轉帳 ' + state.transfers.length + ' 筆'); renderAll(); });
+  }
+  function handleImportFile(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var text = String(reader.result);
+        if (/\.json$/i.test(file.name) || text.trim()[0] === '{') {
+          var json = JSON.parse(text);
+          if (json && Array.isArray(json.transactions) && Array.isArray(json.transfers)) {
+            if (!confirm('JSON 匯入會取代目前全部資料，確定？')) return;
+            var meta = null;
+            if (Array.isArray(json.categories) && Array.isArray(json.accounts)) {
+              meta = { categories: json.categories, accounts: json.accounts, projects: json.projects || [], budgets: json.budgets || null };
+            }
+            applyImported({ transactions: json.transactions, transfers: json.transfers }, meta);
+            return;
+          }
+          throw new Error('JSON 格式不符：需要 transactions 與 transfers 陣列');
+        }
+        var data = Importer.importLegacyCSV(text);
+        if (!confirm('舊 App CSV 匯入會取代目前全部資料 (收支 ' + data.transactions.length + ' 筆，轉帳 ' + data.transfers.length + ' 筆)，確定？')) return;
+        applyImported(data, null);
+      } catch (err) {
+        alert('匯入失敗：' + err.message);
+      }
+    };
+    reader.readAsText(file, 'UTF-8');
+  }
+  function exportCSV() {
+    var rows = Importer.exportLegacyRows({ transactions: state.transactions, transfers: state.transfers });
+    var csv = CsvUtil.serializeCSV(Importer.LEGACY_HEADERS, rows);
+    download('penny101-export-' + todayStr() + '.csv', '﻿' + csv, 'text/csv;charset=utf-8');
+  }
+  function exportJSON() {
+    var backup = {
+      app: 'penny101-pwa', version: 1, exported_at: new Date().toISOString(),
+      transactions: state.transactions, transfers: state.transfers,
+      categories: state.categories, accounts: state.accounts,
+      projects: state.projects, budgets: state.budgets
+    };
+    download('penny101-backup-' + todayStr() + '.json', JSON.stringify(backup, null, 1), 'application/json;charset=utf-8');
+  }
+
+  // ---------- 導覽與事件 ----------
+  function switchView(view) {
+    state.view = view;
+    ['home', 'calendar', 'reports', 'search', 'more'].forEach(function (v) {
+      $('view-' + v).style.display = v === view ? 'block' : 'none';
+      $('nav-' + v).classList.toggle('active', v === view);
+    });
+    renderAll();
+  }
+  function renderAll() {
+    if (state.view === 'home') renderHome();
+    if (state.view === 'calendar') renderCalendar();
+    if (state.view === 'reports') renderReports();
+    if (state.view === 'search') { fillFilterSelects(); renderSearch(); }
+    if (state.view === 'more') renderMore();
+  }
+  function init() {
+    ['home', 'calendar', 'reports', 'search', 'more'].forEach(function (v) {
+      $('nav-' + v).addEventListener('click', function () { switchView(v); });
+    });
+    $('btn-add').addEventListener('click', function () { openTxModal(null); });
+    $('btn-add2').addEventListener('click', function () { openTxModal(null); });
+    $('home-month').addEventListener('change', function () { state.homeMonth = this.value || monthStr(new Date()); renderHome(); });
+    $('cal-month').addEventListener('change', function () { state.calMonth = this.value || monthStr(new Date()); state.calSelected = null; renderCalendar(); });
+    $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); renderReports(); });
+    $('budget-month').addEventListener('change', function () { state.budgetMonth = this.value || monthStr(new Date()); renderBudgetEditor(); });
+    ['search-kw', 'search-from', 'search-to', 'search-type', 'search-cat', 'search-account'].forEach(function (id) {
+      $(id).addEventListener('input', renderSearch);
+      $(id).addEventListener('change', renderSearch);
+    });
+    $('tab-tx').addEventListener('click', function () { switchFormTab('tx'); });
+    $('tab-transfer').addEventListener('click', function () { switchFormTab('transfer'); });
+    $('f-main').addEventListener('change', updateSubList);
+    $('f-save').addEventListener('click', function () {
+      if ($('form-tx').style.display !== 'none') saveTx(); else saveTransfer();
+    });
+    $('f-cancel').addEventListener('click', closeModal);
+    $('f-delete').addEventListener('click', deleteEditing);
+    $('record-modal').addEventListener('click', function (e) { if (e.target === this) closeModal(); });
+    $('import-file').addEventListener('change', function () { if (this.files[0]) handleImportFile(this.files[0]); this.value = ''; });
+    $('import-file2').addEventListener('change', function () { if (this.files[0]) handleImportFile(this.files[0]); this.value = ''; });
+    $('btn-export-csv').addEventListener('click', exportCSV);
+    $('btn-export-json').addEventListener('click', exportJSON);
+    $('btn-save-budget').addEventListener('click', saveBudgets);
+    $('btn-add-account').addEventListener('click', function () {
+      var name = prompt('新增帳戶名稱'); if (!name) return; name = name.trim(); if (!name) return;
+      ensureListValue(state.accounts, name); saveMeta().then(renderAll);
+    });
+    $('btn-add-cat').addEventListener('click', function () {
+      var name = prompt('新增主分類名稱'); if (!name) return; name = name.trim(); if (!name) return;
+      if (!state.categories.some(function (c) { return c.name === name; })) state.categories.push({ name: name, subs: [] });
+      saveMeta().then(renderAll);
+    });
+    $('btn-wipe').addEventListener('click', function () {
+      if (!confirm('確定清除這台裝置上的全部記帳資料？此動作無法復原 (建議先匯出備份)')) return;
+      DB.replaceAll({ transactions: [], transfers: [] }, { categories: [], accounts: [], projects: [], budgets: {} }).then(function () { location.reload(); });
+    });
+    window.addEventListener('resize', function () { if (state.view === 'reports') drawTrend(); });
+    loadAll().then(function () {
+      state.calSelected = todayStr();
+      renderAll();
+    }).catch(function (err) {
+      document.body.innerHTML = '<p style="padding:20px">資料庫開啟失敗：' + esc(err.message) + '</p>';
+    });
+  }
+  document.addEventListener('DOMContentLoaded', init);
+})();
