@@ -16,6 +16,8 @@
     calMonth: monthStr(new Date()),
     calSelected: null,
     reportMonth: monthStr(new Date()),
+    reportType: 'expense',   // 報表頁籤: 'expense' | 'income'
+    reportExpanded: {},      // 報表分類清單展開中的主分類 { 名稱: true }
     budgetMonth: monthStr(new Date()),
     editing: null     // {kind:'tx'|'transfer', id}
   };
@@ -233,30 +235,117 @@
   }
 
   // ---------- 報表 ----------
+  var RA = window.ReportAgg;
+  var WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+  function weekdayOf(ds) {
+    var p = ds.split('-');
+    return WEEKDAYS[new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])).getDay()];
+  }
+  /* 長條數值標籤格式 (邏輯在 report.js, 有 Node 測試覆蓋) */
+  function fmtShort(v) { return RA.formatShort(v); }
   function renderReports() {
     var ym = state.reportMonth;
     $('report-month').value = ym;
-    var txs = monthTxsIncluded(ym).filter(function (t) { return t.type === 'expense'; });
-    var byCat = new Map();
-    txs.forEach(function (t) { byCat.set(t.main_category, (byCat.get(t.main_category) || 0n) + amt(t)); });
-    var entries = Array.from(byCat.entries()).sort(function (a, b) { return a[1] < b[1] ? 1 : -1; });
-    var total = entries.reduce(function (s, e) { return s + e[1]; }, 0n);
-    $('report-pie').innerHTML = donutSvg(entries, total);
-    $('report-legend').innerHTML = entries.length ? entries.map(function (e, i) {
-      var pct = total > 0n ? (Number(e[1] * 10000n / total) / 100).toFixed(1) : '0.0';
-      return '<div class="legend-row"><span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' +
-        '<span class="legend-name">' + esc(e[0]) + '</span><span>' + M.formatDisplay(e[1]) + ' (' + pct + '%)</span></div>';
-    }).join('') : '<p class="muted">這個月沒有支出</p>';
-    drawTrend();
+    var type = state.reportType;
+    $('report-tab-expense').classList.toggle('active', type === 'expense');
+    $('report-tab-income').classList.toggle('active', type === 'income');
+    $('report-cat-title').textContent = type === 'expense' ? '當月支出分類占比' : '當月收入分類占比';
+    var txs = monthTxsIncluded(ym).filter(function (t) { return t.type === type; });
+    var entries = RA.byCategory(txs);
+    var total = entries.reduce(function (s, e) { return s + e.total; }, 0n);
+    $('report-pie').innerHTML = donutSvg(entries, total, type);
+    $('report-legend').innerHTML = legendHtml(entries, total, type);
+    $('report-legend').querySelectorAll('[data-cat-toggle]').forEach(function (row) {
+      row.addEventListener('click', function () {
+        var name = row.dataset.catToggle;
+        if (state.reportExpanded[name]) delete state.reportExpanded[name];
+        else state.reportExpanded[name] = true;
+        renderReports();
+      });
+    });
+    $('report-daily').innerHTML = dailySvg(ym, txs, type);
+    $('report-days').innerHTML = dailyListHtml(ym, txs, type, total);
+    $('report-trend').innerHTML = trendSvg();
+  }
+  function legendHtml(entries, total, type) {
+    if (!entries.length) return '<p class="muted">這個月沒有' + (type === 'expense' ? '支出' : '收入') + '</p>';
+    return entries.map(function (e, i) {
+      var pct = RA.pctOf(e.total, total).toFixed(1);
+      var hasSubs = e.subs.some(function (s) { return s.name !== ''; });
+      var open = !!state.reportExpanded[e.name];
+      var html = '<div class="legend-row' + (hasSubs ? ' clickable' : '') + '"' +
+        (hasSubs ? ' data-cat-toggle="' + esc(e.name) + '" role="button" title="點按展開子分類明細"' : '') + '>' +
+        '<span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' +
+        '<span class="legend-name">' + esc(e.name) +
+        (hasSubs ? ' <span class="legend-caret">' + (open ? '▾' : '▸') + '</span>' : '') + '</span>' +
+        '<span>' + M.formatDisplay(e.total) + ' (' + pct + '%)</span></div>';
+      if (hasSubs && open) {
+        html += '<div class="legend-subs">' + e.subs.map(function (s) {
+          var spct = RA.pctOf(s.total, e.total).toFixed(1);
+          return '<div class="legend-sub-row"><span class="legend-name">' + esc(s.name || '未填子分類') + '</span>' +
+            '<span>' + M.formatDisplay(s.total) + ' (' + spct + '%)</span></div>';
+        }).join('') + '</div>';
+      }
+      return html;
+    }).join('');
+  }
+  /* 當月每日長條圖 (SVG): 非零日子畫長條, 前 5 大與達最大值一半者標金額 */
+  function dailySvg(ym, txs, type) {
+    var series = RA.dailySeries(txs, ym);
+    var max = 0n;
+    series.forEach(function (v) { if (v > max) max = v; });
+    if (max === 0n) return '<p class="muted">這個月沒有' + (type === 'expense' ? '支出' : '收入') + '紀錄</p>';
+    var W = 640, top = 22, chartH = 110, axisY = top + chartH, H = axisY + 16;
+    var slot = W / series.length, barW = Math.max(6, slot * 0.58);
+    var color = type === 'expense' ? '#c62828' : '#2e7d32';
+    var ranked = series.map(function (v, i) { return { d: i, v: v }; })
+      .filter(function (x) { return x.v > 0n; })
+      .sort(function (a, b) { return a.v < b.v ? 1 : -1; });
+    var labelDays = {};
+    ranked.slice(0, 5).forEach(function (x) { labelDays[x.d] = true; });
+    ranked.forEach(function (x) { if (x.v * 2n >= max) labelDays[x.d] = true; });
+    var parts = '';
+    series.forEach(function (v, i) {
+      var x = i * slot + slot / 2;
+      var ds = ym + '-' + pad(i + 1);
+      if (v > 0n) {
+        var h = Number(v * 10000n / max) / 10000 * chartH;
+        parts += '<rect x="' + (x - barW / 2).toFixed(1) + '" y="' + (axisY - h).toFixed(1) +
+          '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, h).toFixed(1) + '" fill="' + color + '">' +
+          '<title>' + esc(ds + ' (星期' + weekdayOf(ds) + ') ' + (type === 'expense' ? '支出 ' : '收入 ') + M.formatDisplay(v)) + '</title></rect>';
+        if (labelDays[i]) {
+          parts += '<text x="' + x.toFixed(1) + '" y="' + (axisY - h - 4).toFixed(1) + '" text-anchor="middle" class="svg-label">' + fmtShort(v) + '</text>';
+        }
+      }
+      parts += '<text x="' + x.toFixed(1) + '" y="' + (axisY + 12) + '" text-anchor="middle" class="svg-axis">' + (i + 1) + '</text>';
+    });
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" class="chart-svg" role="img">' +
+      '<line x1="0" y1="' + axisY + '" x2="' + W + '" y2="' + axisY + '" stroke="#e0e0e0"></line>' + parts + '</svg>';
+  }
+  /* 整月逐日清單 (日期大到小): 0 元的日子也列, 灰字, 方便看出哪天沒記帳 */
+  function dailyListHtml(ym, txs, type, total) {
+    var series = RA.dailySeries(txs, ym);
+    var cls = type === 'expense' ? 'exp' : 'inc';
+    var sign = type === 'expense' ? '-' : '';
+    var html = '<div class="row-line"><strong>全月' + (type === 'expense' ? '總支出' : '總收入') + '</strong>' +
+      '<strong class="' + cls + '">' + sign + M.formatDisplay(total) + '</strong></div>';
+    for (var d = series.length; d >= 1; d--) {
+      var ds = ym + '-' + pad(d);
+      var v = series[d - 1];
+      var amtHtml = v === 0n ? '<span class="muted">0</span>'
+        : '<span class="' + cls + '">' + sign + M.formatDisplay(v) + '</span>';
+      html += '<div class="row-line"><span>' + ds + ' 星期' + weekdayOf(ds) + '</span>' + amtHtml + '</div>';
+    }
+    return html;
   }
   var COLORS = ['#2e7d32', '#1565c0', '#ef6c00', '#6a1b9a', '#c62828', '#00838f', '#558b2f', '#4527a0', '#ad1457', '#37474f', '#827717', '#0277bd'];
-  function donutSvg(entries, total) {
+  function donutSvg(entries, total, type) {
     if (!entries.length || total === 0n) return '<p class="muted">沒有資料</p>';
     var cx = 100, cy = 100, r = 80, inner = 48;
-    var acc = 0n; var paths = '';
+    var acc = 0n; var paths = ''; var labels = '';
     entries.forEach(function (e, i) {
       var start = Number(acc) / Number(total) * Math.PI * 2 - Math.PI / 2;
-      acc += e[1];
+      acc += e.total;
       var end = Number(acc) / Number(total) * Math.PI * 2 - Math.PI / 2;
       if (entries.length === 1) end = start + Math.PI * 2 - 0.001;
       var large = (end - start) > Math.PI ? 1 : 0;
@@ -266,38 +355,53 @@
       var x4 = cx + inner * Math.cos(start), y4 = cy + inner * Math.sin(start);
       paths += '<path d="M' + x1 + ' ' + y1 + ' A' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x2 + ' ' + y2 +
         ' L' + x3 + ' ' + y3 + ' A' + inner + ' ' + inner + ' 0 ' + large + ' 0 ' + x4 + ' ' + y4 + ' Z" fill="' + COLORS[i % COLORS.length] + '"></path>';
+      var pct = RA.pctOf(e.total, total);
+      if (pct >= 3) {
+        var mid = (start + end) / 2;
+        var lr = (r + inner) / 2;
+        labels += '<text x="' + (cx + lr * Math.cos(mid)).toFixed(1) + '" y="' + (cy + lr * Math.sin(mid) + 3.5).toFixed(1) +
+          '" text-anchor="middle" class="donut-pct">' + pct.toFixed(1) + '%</text>';
+      }
     });
-    return '<svg viewBox="0 0 200 200" class="donut">' + paths +
-      '<text x="100" y="96" text-anchor="middle" class="donut-label">本月支出</text>' +
+    return '<svg viewBox="0 0 200 200" class="donut" role="img">' + paths + labels +
+      '<text x="100" y="96" text-anchor="middle" class="donut-label">' + (type === 'income' ? '總收入' : '總支出') + '</text>' +
       '<text x="100" y="116" text-anchor="middle" class="donut-value">' + M.formatDisplay(total) + '</text></svg>';
   }
-  function drawTrend() {
-    var canvas = $('trend-canvas');
+  /* 近 12 個月收支趨勢 (SVG): 每根長條上方標金額, 長條內含 title 完整金額 */
+  function trendSvg() {
     var months = [];
     for (var i = 11; i >= 0; i--) months.push(shiftMonth(monthStr(new Date()), -i));
-    var data = months.map(function (ym) {
-      var txs = monthTxsIncluded(ym);
-      return { ym: ym, inc: sumBy(txs, 'income'), exp: sumBy(txs, 'expense') };
-    });
+    var included = state.transactions.filter(function (t) { return isIncluded(t.account); });
+    var data = RA.monthlyTotals(included, months);
     var max = 0n;
     data.forEach(function (d) { if (d.inc > max) max = d.inc; if (d.exp > max) max = d.exp; });
-    var w = canvas.clientWidth || 640, h = 220, dpr = window.devicePixelRatio || 1;
-    canvas.width = w * dpr; canvas.height = h * dpr;
-    var ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, w, h);
-    if (max === 0n) { ctx.fillStyle = '#666'; ctx.font = '13px sans-serif'; ctx.fillText('近 12 個月沒有資料', 12, 24); return; }
-    var groupW = w / 12, barW = Math.min(14, groupW / 3);
+    if (max === 0n) return '<p class="muted">近 12 個月沒有資料</p>';
+    var W = 640, top = 40, chartH = 160, axisY = top + chartH, H = axisY + 18;
+    var slot = W / 12, barW = 15;
+    var parts = '<text x="0" y="14" class="svg-legend-inc">■ 收入</text>' +
+      '<text x="54" y="14" class="svg-legend-exp">■ 支出</text>';
     data.forEach(function (d, i) {
-      var ih = Number(d.inc * 10000n / max) / 10000 * (h - 40);
-      var eh = Number(d.exp * 10000n / max) / 10000 * (h - 40);
-      var x = i * groupW + groupW / 2;
-      ctx.fillStyle = '#2e7d32'; ctx.fillRect(x - barW - 1, h - 20 - ih, barW, ih);
-      ctx.fillStyle = '#c62828'; ctx.fillRect(x + 1, h - 20 - eh, barW, eh);
-      ctx.fillStyle = '#666'; ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
-      ctx.fillText(d.ym.slice(5), x, h - 6);
+      var gx = i * slot + slot / 2;
+      var ih = Number(d.inc * 10000n / max) / 10000 * chartH;
+      var eh = Number(d.exp * 10000n / max) / 10000 * chartH;
+      if (d.inc > 0n) {
+        parts += '<rect x="' + (gx - barW - 2).toFixed(1) + '" y="' + (axisY - ih).toFixed(1) + '" width="' + barW +
+          '" height="' + Math.max(1, ih).toFixed(1) + '" fill="#2e7d32"><title>' + esc(d.ym + ' 收入 ' + M.formatDisplay(d.inc)) + '</title></rect>';
+      }
+      if (d.exp > 0n) {
+        parts += '<rect x="' + (gx + 2).toFixed(1) + '" y="' + (axisY - eh).toFixed(1) + '" width="' + barW +
+          '" height="' + Math.max(1, eh).toFixed(1) + '" fill="#c62828"><title>' + esc(d.ym + ' 支出 ' + M.formatDisplay(d.exp)) + '</title></rect>';
+      }
+      var iy = axisY - ih - 4, ey = axisY - eh - 4;
+      if (d.inc > 0n && d.exp > 0n && Math.abs(iy - ey) < 12) {
+        if (ih <= eh) iy = ey - 12; else ey = iy - 12;
+      }
+      if (d.inc > 0n) parts += '<text x="' + (gx - 2 - barW / 2).toFixed(1) + '" y="' + iy.toFixed(1) + '" text-anchor="middle" class="svg-label">' + fmtShort(d.inc) + '</text>';
+      if (d.exp > 0n) parts += '<text x="' + (gx + 2 + barW / 2).toFixed(1) + '" y="' + ey.toFixed(1) + '" text-anchor="middle" class="svg-label">' + fmtShort(d.exp) + '</text>';
+      parts += '<text x="' + gx.toFixed(1) + '" y="' + (axisY + 13) + '" text-anchor="middle" class="svg-axis">' + d.ym.slice(5) + '</text>';
     });
-    ctx.textAlign = 'left'; ctx.fillStyle = '#2e7d32'; ctx.fillText('■ 收入', 8, 14);
-    ctx.fillStyle = '#c62828'; ctx.fillText('■ 支出', 58, 14);
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" class="chart-svg" role="img">' +
+      '<line x1="0" y1="' + axisY + '" x2="' + W + '" y2="' + axisY + '" stroke="#e0e0e0"></line>' + parts + '</svg>';
   }
 
   // ---------- 搜尋 ----------
@@ -729,7 +833,9 @@
     $('btn-add2').addEventListener('click', function () { openTxModal(null); });
     $('home-month').addEventListener('change', function () { state.homeMonth = this.value || monthStr(new Date()); renderHome(); });
     $('cal-month').addEventListener('change', function () { state.calMonth = this.value || monthStr(new Date()); state.calSelected = null; renderCalendar(); });
-    $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); renderReports(); });
+    $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); state.reportExpanded = {}; renderReports(); });
+    $('report-tab-expense').addEventListener('click', function () { state.reportType = 'expense'; state.reportExpanded = {}; renderReports(); });
+    $('report-tab-income').addEventListener('click', function () { state.reportType = 'income'; state.reportExpanded = {}; renderReports(); });
     $('budget-month').addEventListener('change', function () { state.budgetMonth = this.value || monthStr(new Date()); renderBudgetEditor(); });
     ['search-kw', 'search-from', 'search-to', 'search-type', 'search-cat', 'search-account'].forEach(function (id) {
       $(id).addEventListener('input', renderSearch);
@@ -765,7 +871,6 @@
       if (!confirm('確定清除這台裝置上的全部記帳資料？此動作無法復原 (建議先匯出備份)')) return;
       DB.replaceAll({ transactions: [], transfers: [] }, { categories: [], accounts: [], projects: [], budgets: {}, accountSettings: {} }).then(function () { location.reload(); });
     });
-    window.addEventListener('resize', function () { if (state.view === 'reports') drawTrend(); });
     loadAll().then(function () {
       state.calSelected = todayStr();
       renderAll();
