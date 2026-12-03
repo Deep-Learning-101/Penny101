@@ -18,6 +18,7 @@
     reportMonth: monthStr(new Date()),
     reportType: 'expense',   // 報表頁籤: 'expense' | 'income'
     reportExpanded: {},      // 報表分類清單展開中的主分類 { 名稱: true }
+    reportSelectedSub: null, // 報表子分類明細: { main: 主分類, sub: 子分類 }
     budgetMonth: monthStr(new Date()),
     editing: null     // {kind:'tx'|'transfer', id}
   };
@@ -255,14 +256,34 @@
     var total = entries.reduce(function (s, e) { return s + e.total; }, 0n);
     $('report-pie').innerHTML = donutSvg(entries, total, type);
     $('report-legend').innerHTML = legendHtml(entries, total, type);
-    $('report-legend').querySelectorAll('[data-cat-toggle]').forEach(function (row) {
+    [$('report-legend'), $('report-pie')].forEach(function (root) {
+      if (!root) return;
+      root.querySelectorAll('[data-cat-toggle]').forEach(function (row) {
+        row.addEventListener('click', function () {
+          var name = row.dataset.catToggle;
+          if (state.reportExpanded[name]) {
+            delete state.reportExpanded[name];
+            if (state.reportSelectedSub && state.reportSelectedSub.main === name) state.reportSelectedSub = null;
+          } else state.reportExpanded[name] = true;
+          renderReports();
+        });
+      });
+    });
+    $('report-legend').querySelectorAll('[data-sub-select]').forEach(function (row) {
       row.addEventListener('click', function () {
-        var name = row.dataset.catToggle;
-        if (state.reportExpanded[name]) delete state.reportExpanded[name];
-        else state.reportExpanded[name] = true;
+        var main = row.dataset.main;
+        var sub = row.dataset.sub || '';
+        if (state.reportSelectedSub && state.reportSelectedSub.main === main && state.reportSelectedSub.sub === sub) {
+          state.reportSelectedSub = null;
+        } else {
+          state.reportExpanded[main] = true;
+          state.reportSelectedSub = { main: main, sub: sub };
+        }
         renderReports();
       });
     });
+    $('report-sub-detail').innerHTML = reportSubDetailHtml(txs);
+    bindItemClicks($('report-sub-detail'));
     $('report-daily').innerHTML = dailySvg(ym, txs, type);
     $('report-days').innerHTML = dailyListHtml(ym, txs, type, total);
     $('report-trend').innerHTML = trendSvg();
@@ -271,23 +292,41 @@
     if (!entries.length) return '<p class="muted">這個月沒有' + (type === 'expense' ? '支出' : '收入') + '</p>';
     return entries.map(function (e, i) {
       var pct = RA.pctOf(e.total, total).toFixed(1);
-      var hasSubs = e.subs.some(function (s) { return s.name !== ''; });
       var open = !!state.reportExpanded[e.name];
-      var html = '<div class="legend-row' + (hasSubs ? ' clickable' : '') + '"' +
-        (hasSubs ? ' data-cat-toggle="' + esc(e.name) + '" role="button" title="點按展開子分類明細"' : '') + '>' +
+      var html = '<button type="button" class="legend-row clickable" data-cat-toggle="' + esc(e.name) +
+        '" aria-expanded="' + (open ? 'true' : 'false') + '" title="點按展開或收合子分類">' +
         '<span class="dot" style="background:' + COLORS[i % COLORS.length] + '"></span>' +
         '<span class="legend-name">' + esc(e.name) +
-        (hasSubs ? ' <span class="legend-caret">' + (open ? '▾' : '▸') + '</span>' : '') + '</span>' +
-        '<span>' + M.formatDisplay(e.total) + ' (' + pct + '%)</span></div>';
-      if (hasSubs && open) {
+        ' <span class="legend-caret">' + (open ? '▾' : '▸') + '</span></span>' +
+        '<span>' + M.formatDisplay(e.total) + ' (' + pct + '%)</span></button>';
+      if (open) {
         html += '<div class="legend-subs">' + e.subs.map(function (s) {
           var spct = RA.pctOf(s.total, e.total).toFixed(1);
-          return '<div class="legend-sub-row"><span class="legend-name">' + esc(s.name || '未填子分類') + '</span>' +
-            '<span>' + M.formatDisplay(s.total) + ' (' + spct + '%)</span></div>';
+          var selected = state.reportSelectedSub && state.reportSelectedSub.main === e.name && state.reportSelectedSub.sub === s.name;
+          return '<button type="button" class="legend-sub-row' + (selected ? ' selected' : '') + '" data-sub-select' +
+            ' data-main="' + esc(e.name) + '" data-sub="' + esc(s.name) + '" title="點按看這個子分類的逐筆明細">' +
+            '<span class="legend-name">' + esc(s.name || '未填子分類') + '</span>' +
+            '<span>' + M.formatDisplay(s.total) + ' (' + spct + '%)</span></button>';
         }).join('') + '</div>';
       }
       return html;
     }).join('');
+  }
+  /* 子分類逐筆明細: 點子分類後列出該月、該類型、該主/子分類的每一筆, 可直接點開編輯 */
+  function reportSubDetailHtml(txs) {
+    var sel = state.reportSelectedSub;
+    if (!sel) {
+      return '<p class="muted small">點主分類可展開子分類；再點子分類，這裡會列出該子分類本月每一筆紀錄。</p>';
+    }
+    var rows = sortedDesc(txs.filter(function (t) {
+      return t.main_category === sel.main && (t.sub_category || '') === sel.sub;
+    }));
+    var subTotal = rows.reduce(function (s, t) { return s + amt(t); }, 0n);
+    var cls = state.reportType === 'income' ? 'inc' : 'exp';
+    var sign = state.reportType === 'income' ? '+' : '-';
+    return '<div class="row-line"><strong>' + esc(sel.main) + ' / ' + esc(sel.sub || '未填子分類') + '</strong>' +
+      '<strong class="' + cls + '">' + sign + M.formatDisplay(subTotal) + ' · ' + rows.length + ' 筆</strong></div>' +
+      (rows.length ? rows.map(txItemHtml).join('') : '<p class="muted">這個子分類本月沒有紀錄</p>');
   }
   /* 當月每日長條圖 (SVG): 非零日子畫長條, 前 5 大與達最大值一半者標金額 */
   function dailySvg(ym, txs, type) {
@@ -354,7 +393,8 @@
       var x3 = cx + inner * Math.cos(end), y3 = cy + inner * Math.sin(end);
       var x4 = cx + inner * Math.cos(start), y4 = cy + inner * Math.sin(start);
       paths += '<path d="M' + x1 + ' ' + y1 + ' A' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x2 + ' ' + y2 +
-        ' L' + x3 + ' ' + y3 + ' A' + inner + ' ' + inner + ' 0 ' + large + ' 0 ' + x4 + ' ' + y4 + ' Z" fill="' + COLORS[i % COLORS.length] + '"></path>';
+        ' L' + x3 + ' ' + y3 + ' A' + inner + ' ' + inner + ' 0 ' + large + ' 0 ' + x4 + ' ' + y4 + ' Z" fill="' + COLORS[i % COLORS.length] +
+        '" data-cat-toggle="' + esc(e.name) + '" style="cursor:pointer"><title>' + esc(e.name + ' ' + M.formatDisplay(e.total)) + '</title></path>';
       var pct = RA.pctOf(e.total, total);
       if (pct >= 3) {
         var mid = (start + end) / 2;
@@ -774,8 +814,11 @@
     }
     if (s.note && !s.configured) text = s.note;
     box.textContent = text;
-    if (connBtn) connBtn.style.display = s.connected ? 'none' : '';
-    if (nowBtn) nowBtn.style.display = s.connected ? '' : 'none';
+    if (connBtn) {
+      connBtn.textContent = s.needsReconnect ? '重新連接 Google Drive' : '連接 Google Drive';
+      connBtn.style.display = (!s.connected || s.needsReconnect) ? '' : 'none';
+    }
+    if (nowBtn) nowBtn.style.display = (s.connected && !s.needsReconnect) ? '' : 'none';
     if (disBtn) disBtn.style.display = s.connected ? '' : 'none';
   }
   function initSync() {
@@ -833,9 +876,9 @@
     $('btn-add2').addEventListener('click', function () { openTxModal(null); });
     $('home-month').addEventListener('change', function () { state.homeMonth = this.value || monthStr(new Date()); renderHome(); });
     $('cal-month').addEventListener('change', function () { state.calMonth = this.value || monthStr(new Date()); state.calSelected = null; renderCalendar(); });
-    $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); state.reportExpanded = {}; renderReports(); });
-    $('report-tab-expense').addEventListener('click', function () { state.reportType = 'expense'; state.reportExpanded = {}; renderReports(); });
-    $('report-tab-income').addEventListener('click', function () { state.reportType = 'income'; state.reportExpanded = {}; renderReports(); });
+    $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
+    $('report-tab-expense').addEventListener('click', function () { state.reportType = 'expense'; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
+    $('report-tab-income').addEventListener('click', function () { state.reportType = 'income'; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
     $('budget-month').addEventListener('change', function () { state.budgetMonth = this.value || monthStr(new Date()); renderBudgetEditor(); });
     ['search-kw', 'search-from', 'search-to', 'search-type', 'search-cat', 'search-account'].forEach(function (id) {
       $(id).addEventListener('input', renderSearch);
