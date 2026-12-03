@@ -90,11 +90,13 @@ button { font: inherit; cursor: pointer; }
 .donut-value { font-size: 15px; font-weight: 700; fill: var(--ink); }
 .donut-pct { font-size: 10px; font-weight: 700; fill: #fff; paint-order: stroke; stroke: rgba(0,0,0,.3); stroke-width: 2.5; }
 .legend { flex: 1; min-width: 220px; }
-.legend-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.legend-row { display: flex; align-items: center; gap: 8px; padding: 7px 2px; border: 0; border-bottom: 1px solid var(--line); font-size: 14px; width: 100%; background: none; color: inherit; text-align: left; }
 .legend-row.clickable { cursor: pointer; }
+.legend-row.clickable:active { background: #f1f8e9; }
 .legend-caret { color: var(--muted); font-size: 11px; }
 .legend-subs { padding-left: 20px; }
-.legend-sub-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; border-bottom: 1px dashed var(--line); font-size: 13px; color: #555; }
+.legend-sub-row { display: flex; align-items: center; gap: 8px; padding: 6px 2px; border: 0; border-bottom: 1px dashed var(--line); font-size: 13px; color: #555; width: 100%; background: none; text-align: left; }
+.legend-sub-row.selected { color: var(--green-dark); font-weight: 700; background: #f1f8e9; }
 .legend-name { flex: 1; }
 .dot { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 .chart-svg { width: 100%; height: auto; display: block; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }

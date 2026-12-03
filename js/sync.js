@@ -87,6 +87,9 @@
     }
 
     // ---------- Google 授權 (GIS token client) ----------
+    /* 只有使用者主動點「連接/重新連接」時才能跳 Google 授權畫面。
+       App 啟動、記帳後自動上傳、網路恢復等背景同步一律用 prompt:'none':
+       能無聲取得 token 就同步, 不能就標記 needsReconnect, 絕不打斷使用者。 */
     function ensureToken(interactive) {
       if (token && Date.now() < tokenExp - 60000) return Promise.resolve(token);
       if (!gisAvailable()) {
@@ -114,7 +117,7 @@
             reject(e2);
           }
         });
-        client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+        client.requestAccessToken({ prompt: interactive ? 'consent' : 'none' });
       });
     }
 
