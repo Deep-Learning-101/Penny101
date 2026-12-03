@@ -43,7 +43,14 @@
 
   <!-- 報表 -->
   <section id="view-reports" style="display:none">
-    <div class="month-row"><input type="month" id="report-month" aria-label="月份"></div>
+    <div class="month-row">
+      <div class="tabs">
+        <button id="report-period-month" class="active">月</button>
+        <button id="report-period-year">年</button>
+      </div>
+      <input type="month" id="report-month" aria-label="月份">
+      <select id="report-year" aria-label="年份" style="display:none"></select>
+    </div>
     <div class="tabs">
       <button id="report-tab-expense" class="active">支出</button>
       <button id="report-tab-income">收入</button>
@@ -55,7 +62,7 @@
     </div>
     <h2 class="section-title">分類明細</h2>
     <div id="report-sub-detail"></div>
-    <h2 class="section-title">每日趨勢</h2>
+    <h2 class="section-title" id="report-daily-title">每日趨勢</h2>
     <div id="report-daily"></div>
     <div id="report-days"></div>
     <h2 class="section-title">近 12 個月收支趨勢</h2>
