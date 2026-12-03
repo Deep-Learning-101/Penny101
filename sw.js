@@ -1,5 +1,5 @@
 /* Service worker: App 外殼快取優先, 離線可用。資料在 IndexedDB, 不經過這裡。 */
-var CACHE_NAME = 'penny101-pwa-v7';
+var CACHE_NAME = 'penny101-pwa-v8';
 var ASSETS = [
   './',
   './index.html',
