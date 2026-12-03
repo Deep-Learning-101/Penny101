@@ -30,6 +30,7 @@
       configured: !!clientId && clientId.length > 20,
       connected: false,
       needsReconnect: false,
+      pendingAuth: false,
       isPrimary: false,
       dirty: false,
       deviceId: '',
@@ -42,7 +43,7 @@
     function status() {
       return {
         configured: st.configured, connected: st.connected,
-        needsReconnect: st.needsReconnect, isPrimary: st.isPrimary,
+        needsReconnect: st.needsReconnect, pendingAuth: st.pendingAuth, isPrimary: st.isPrimary,
         dirty: st.dirty, lastSyncAt: st.lastSyncAt,
         lastOriginPrimary: st.lastOriginPrimary, note: st.note,
         gisLoaded: gisAvailable()
@@ -105,6 +106,7 @@
               token = resp.access_token;
               tokenExp = Date.now() + (Number(resp.expires_in) || 3600) * 1000;
               st.needsReconnect = false;
+              st.pendingAuth = false;
               resolve(token);
             } else {
               var err = new Error('Google 授權失敗'); err.code = 'AUTH';
@@ -131,17 +133,20 @@
         return res;
       });
     }
-    /* 401 時安靜地重取 token 再試一次; 再失敗標記需要重新連接 */
+    /* 401 時安靜地重取 token 再試一次。背景授權拿不到時只標記 pendingAuth
+       (待使用者下次按「立即同步」時再授權), 不升級成「需要重新連接」的警報狀態:
+       Google 給瀏覽器 App 的 token 只有約 1 小時, 又沒有 refresh token,
+       在手機 PWA 上無聲續約常被瀏覽器擋下, 這是常態而不是故障。 */
     function callApi(fn) {
       return ensureToken(false).then(fn).catch(function (e) {
         if (e && e.status === 401) {
           token = null; tokenExp = 0;
           return ensureToken(false).then(fn).catch(function (e2) {
-            st.needsReconnect = true; emit();
+            st.pendingAuth = true; emit();
             throw e2;
           });
         }
-        if (e && e.code === 'AUTH') { st.needsReconnect = true; emit(); }
+        if (e && e.code === 'AUTH') { st.pendingAuth = true; emit(); }
         throw e;
       });
     }
@@ -335,8 +340,22 @@
         return false;
       });
     }
+    /* 使用者主動按「立即同步」: 這是使用者手勢, 可以跳一次 Google 授權。
+       token 還有效時 ensureToken 直接用快取, 不會跳畫面。 */
+    function syncNowUser() {
+      if (!st.connected) return Promise.resolve(false);
+      return ensureToken(true).then(function () { return reconcile(); })
+        .catch(function (e) {
+          if (typeof console !== 'undefined') console.warn('Penny101 手動同步授權失敗', e);
+          if (e && (e.code === 'AUTH' || e.status === 401)) st.needsReconnect = true;
+          emit();
+          return false;
+        });
+    }
     function disconnect() {
       st.connected = false;
+      st.pendingAuth = false;
+      st.needsReconnect = false;
       token = null; tokenExp = 0;
       if (timer) { clearTimeout(timer); timer = null; }
       return saveMeta().then(function () { emit(); return true; });
@@ -364,6 +383,7 @@
       disconnect: disconnect,
       setPrimary: setPrimary,
       syncNow: reconcile,
+      syncNowUser: syncNowUser,
       reconcile: reconcile,
       markDirty: markDirty,
       notifyOnline: notifyOnline,

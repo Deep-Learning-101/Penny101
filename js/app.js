@@ -811,6 +811,7 @@
           ' · 上次來源 ' + (s.lastOriginPrimary ? '主要裝置' : '一般裝置');
       }
       if (s.dirty) text += ' · 有未同步的變更';
+      if (s.pendingAuth) text += ' · 授權已過期 (約 1 小時)，按「立即同步」時會請你確認一次 Google 登入';
     }
     if (s.note && !s.configured) text = s.note;
     box.textContent = text;
@@ -818,7 +819,7 @@
       connBtn.textContent = s.needsReconnect ? '重新連接 Google Drive' : '連接 Google Drive';
       connBtn.style.display = (!s.connected || s.needsReconnect) ? '' : 'none';
     }
-    if (nowBtn) nowBtn.style.display = (s.connected && !s.needsReconnect) ? '' : 'none';
+    if (nowBtn) nowBtn.style.display = s.connected ? '' : 'none';
     if (disBtn) disBtn.style.display = s.connected ? '' : 'none';
   }
   function initSync() {
@@ -833,7 +834,9 @@
       onApplied: function () { renderAll(); }
     });
     $('btn-sync-connect').addEventListener('click', function () { sync.connect(); });
-    $('btn-sync-now').addEventListener('click', function () { sync.syncNow(); });
+    $('btn-sync-now').addEventListener('click', function () {
+      if (sync.syncNowUser) sync.syncNowUser(); else sync.syncNow();
+    });
     $('btn-sync-disconnect').addEventListener('click', function () {
       if (confirm('中斷 Google Drive 連接？只會停止同步，雲端與本機資料都不會刪除。')) sync.disconnect();
     });
