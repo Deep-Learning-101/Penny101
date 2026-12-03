@@ -17,6 +17,8 @@
     calSelected: null,
     reportMonth: monthStr(new Date()),
     reportType: 'expense',   // 報表頁籤: 'expense' | 'income'
+    reportPeriod: 'month',   // 報表期間: 'month' | 'year'
+    reportYear: String(new Date().getFullYear()),
     reportExpanded: {},      // 報表分類清單展開中的主分類 { 名稱: true }
     reportSelectedSub: null, // 報表子分類明細: { main: 主分類, sub: 子分類 }
     budgetMonth: monthStr(new Date()),
@@ -107,6 +109,9 @@
   /* 只計入統計的帳戶的收支 (首頁、報表、預算實際數用) */
   function includedOnly(txs) { return txs.filter(function (t) { return isIncluded(t.account); }); }
   function monthTxsIncluded(ym) { return includedOnly(monthTxs(ym)); }
+  function yearTxsIncluded(year) {
+    return includedOnly(state.transactions.filter(function (t) { return t.date.slice(0, 4) === year; }));
+  }
   /* 總資產: 只加總計入統計的帳戶餘額 (含初始餘額) */
   function totalAssets() {
     return state.accounts.reduce(function (s, a) { return isIncluded(a) ? s + accountBalance(a) : s; }, 0n);
@@ -248,10 +253,30 @@
     var ym = state.reportMonth;
     $('report-month').value = ym;
     var type = state.reportType;
+    var isYear = state.reportPeriod === 'year';
     $('report-tab-expense').classList.toggle('active', type === 'expense');
     $('report-tab-income').classList.toggle('active', type === 'income');
-    $('report-cat-title').textContent = type === 'expense' ? '當月支出分類占比' : '當月收入分類占比';
-    var txs = monthTxsIncluded(ym).filter(function (t) { return t.type === type; });
+    $('report-period-month').classList.toggle('active', !isYear);
+    $('report-period-year').classList.toggle('active', isYear);
+    $('report-month').style.display = isYear ? 'none' : '';
+    var yearSel = $('report-year');
+    yearSel.style.display = isYear ? '' : 'none';
+    if (isYear) {
+      var years = RA.yearsOf(state.transactions);
+      var curYear = String(new Date().getFullYear());
+      if (years.indexOf(curYear) < 0) years.unshift(curYear);
+      var yearsKey = years.join(',');
+      if (yearSel.dataset.years !== yearsKey) {
+        yearSel.innerHTML = years.map(function (y) { return '<option value="' + y + '">' + y + ' 年</option>'; }).join('');
+        yearSel.dataset.years = yearsKey;
+      }
+      if (years.indexOf(state.reportYear) < 0) state.reportYear = years[0];
+      yearSel.value = state.reportYear;
+    }
+    $('report-cat-title').textContent = (isYear ? state.reportYear + ' 年' : '當月') + (type === 'expense' ? '支出' : '收入') + '分類占比';
+    $('report-daily-title').textContent = isYear ? '每月趨勢' : '每日趨勢';
+    var txs = (isYear ? yearTxsIncluded(state.reportYear) : monthTxsIncluded(ym))
+      .filter(function (t) { return t.type === type; });
     var entries = RA.byCategory(txs);
     var total = entries.reduce(function (s, e) { return s + e.total; }, 0n);
     $('report-pie').innerHTML = donutSvg(entries, total, type);
@@ -284,12 +309,17 @@
     });
     $('report-sub-detail').innerHTML = reportSubDetailHtml(txs);
     bindItemClicks($('report-sub-detail'));
-    $('report-daily').innerHTML = dailySvg(ym, txs, type);
-    $('report-days').innerHTML = dailyListHtml(ym, txs, type, total);
+    if (isYear) {
+      $('report-daily').innerHTML = yearMonthlySvg(state.reportYear, type);
+      $('report-days').innerHTML = yearMonthsListHtml(state.reportYear, type, total);
+    } else {
+      $('report-daily').innerHTML = dailySvg(ym, txs, type);
+      $('report-days').innerHTML = dailyListHtml(ym, txs, type, total);
+    }
     $('report-trend').innerHTML = trendSvg();
   }
   function legendHtml(entries, total, type) {
-    if (!entries.length) return '<p class="muted">這個月沒有' + (type === 'expense' ? '支出' : '收入') + '</p>';
+    if (!entries.length) return '<p class="muted">' + (state.reportPeriod === 'year' ? '這一年沒有' : '這個月沒有') + (type === 'expense' ? '支出' : '收入') + '</p>';
     return entries.map(function (e, i) {
       var pct = RA.pctOf(e.total, total).toFixed(1);
       var open = !!state.reportExpanded[e.name];
@@ -312,11 +342,13 @@
       return html;
     }).join('');
   }
-  /* 子分類逐筆明細: 點子分類後列出該月、該類型、該主/子分類的每一筆, 可直接點開編輯 */
+  /* 子分類逐筆明細: 點子分類後列出所選期間、該類型、該主/子分類的每一筆, 可直接點開編輯。
+     年檢視時單一子分類可能有數百筆, 最多列最近 200 筆並註明總筆數。 */
+  var SUB_DETAIL_LIMIT = 200;
   function reportSubDetailHtml(txs) {
     var sel = state.reportSelectedSub;
     if (!sel) {
-      return '<p class="muted small">點主分類可展開子分類；再點子分類，這裡會列出該子分類本月每一筆紀錄。</p>';
+      return '<p class="muted small">點主分類可展開子分類；再點子分類，這裡會列出該子分類在所選期間的每一筆紀錄。</p>';
     }
     var rows = sortedDesc(txs.filter(function (t) {
       return t.main_category === sel.main && (t.sub_category || '') === sel.sub;
@@ -324,9 +356,11 @@
     var subTotal = rows.reduce(function (s, t) { return s + amt(t); }, 0n);
     var cls = state.reportType === 'income' ? 'inc' : 'exp';
     var sign = state.reportType === 'income' ? '+' : '-';
+    var shown = rows.slice(0, SUB_DETAIL_LIMIT);
     return '<div class="row-line"><strong>' + esc(sel.main) + ' / ' + esc(sel.sub || '未填子分類') + '</strong>' +
       '<strong class="' + cls + '">' + sign + M.formatDisplay(subTotal) + ' · ' + rows.length + ' 筆</strong></div>' +
-      (rows.length ? rows.map(txItemHtml).join('') : '<p class="muted">這個子分類本月沒有紀錄</p>');
+      (rows.length ? shown.map(txItemHtml).join('') : '<p class="muted">這個子分類在所選期間沒有紀錄</p>') +
+      (rows.length > SUB_DETAIL_LIMIT ? '<p class="muted small">共 ' + rows.length + ' 筆，僅顯示最近 ' + SUB_DETAIL_LIMIT + ' 筆；要看全部請切回月檢視逐月看。</p>' : '');
   }
   /* 當月每日長條圖 (SVG): 非零日子畫長條, 前 5 大與達最大值一半者標金額 */
   function dailySvg(ym, txs, type) {
@@ -408,6 +442,46 @@
       '<text x="100" y="116" text-anchor="middle" class="donut-value">' + M.formatDisplay(total) + '</text></svg>';
   }
   /* 近 12 個月收支趨勢 (SVG): 每根長條上方標金額, 長條內含 title 完整金額 */
+  /* 年檢視: 該年 12 個月長條 (只畫所選類型), 每柱標金額 */
+  function yearMonthlySvg(year, type) {
+    var included = state.transactions.filter(function (t) { return isIncluded(t.account); });
+    var data = RA.monthlyTotalsOfYear(included, year);
+    var key = type === 'income' ? 'inc' : 'exp';
+    var max = 0n;
+    data.forEach(function (d) { if (d[key] > max) max = d[key]; });
+    if (max === 0n) return '<p class="muted">' + year + ' 年沒有' + (type === 'expense' ? '支出' : '收入') + '紀錄</p>';
+    var W = 640, top = 26, chartH = 120, axisY = top + chartH, H = axisY + 16;
+    var slot = W / 12, barW = Math.max(10, slot * 0.55);
+    var color = type === 'expense' ? '#c62828' : '#2e7d32';
+    var parts = '';
+    data.forEach(function (d, i) {
+      var v = d[key];
+      var x = i * slot + (slot - barW) / 2;
+      if (v > 0n) {
+        var h = Number(v * 10000n / max) / 10000 * chartH;
+        parts += '<rect x="' + x.toFixed(1) + '" y="' + (axisY - h).toFixed(1) + '" width="' + barW.toFixed(1) +
+          '" height="' + Math.max(1, h).toFixed(1) + '" fill="' + color + '"><title>' + esc(d.ym + ' ' + M.formatDisplay(v)) + '</title></rect>' +
+          '<text x="' + (i * slot + slot / 2).toFixed(1) + '" y="' + (axisY - h - 4).toFixed(1) + '" text-anchor="middle" class="svg-label">' + esc(fmtShort(v)) + '</text>';
+      }
+      parts += '<text x="' + (i * slot + slot / 2).toFixed(1) + '" y="' + (axisY + 13) + '" text-anchor="middle" class="svg-axis">' + (i + 1) + '月</text>';
+    });
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" class="chart" role="img" aria-label="' + year + ' 年每月' + (type === 'expense' ? '支出' : '收入') + '">' + parts + '</svg>';
+  }
+  /* 年檢視: 逐月清單 (12 個月全列, 含 0 的月份) */
+  function yearMonthsListHtml(year, type, yearTotal) {
+    var included = state.transactions.filter(function (t) { return isIncluded(t.account); });
+    var data = RA.monthlyTotalsOfYear(included, year);
+    var key = type === 'income' ? 'inc' : 'exp';
+    var cls = type === 'income' ? 'inc' : 'exp';
+    var sign = type === 'income' ? '+' : '-';
+    return data.map(function (d) {
+      var v = d[key];
+      var pct = RA.pctOf(v, yearTotal).toFixed(1);
+      return '<div class="row-line"><span>' + d.ym.slice(5) + ' 月</span>' +
+        (v === 0n ? '<span class="muted">$0</span>' :
+          '<span class="' + cls + '">' + sign + M.formatDisplay(v) + ' (' + pct + '%)</span>') + '</div>';
+    }).join('');
+  }
   function trendSvg() {
     var months = [];
     for (var i = 11; i >= 0; i--) months.push(shiftMonth(monthStr(new Date()), -i));
@@ -880,6 +954,9 @@
     $('home-month').addEventListener('change', function () { state.homeMonth = this.value || monthStr(new Date()); renderHome(); });
     $('cal-month').addEventListener('change', function () { state.calMonth = this.value || monthStr(new Date()); state.calSelected = null; renderCalendar(); });
     $('report-month').addEventListener('change', function () { state.reportMonth = this.value || monthStr(new Date()); state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
+    $('report-period-month').addEventListener('click', function () { state.reportPeriod = 'month'; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
+    $('report-period-year').addEventListener('click', function () { state.reportPeriod = 'year'; state.reportYear = state.reportMonth.slice(0, 4); state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
+    $('report-year').addEventListener('change', function () { state.reportYear = this.value; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
     $('report-tab-expense').addEventListener('click', function () { state.reportType = 'expense'; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
     $('report-tab-income').addEventListener('click', function () { state.reportType = 'income'; state.reportExpanded = {}; state.reportSelectedSub = null; renderReports(); });
     $('budget-month').addEventListener('change', function () { state.budgetMonth = this.value || monthStr(new Date()); renderBudgetEditor(); });

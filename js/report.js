@@ -59,6 +59,20 @@
     });
   }
 
+  /* 指定年份 12 個月的收支總額: 回傳 [{ ym, inc, exp }] (1 月到 12 月) */
+  function monthlyTotalsOfYear(allTxs, year) {
+    var months = [];
+    for (var m = 1; m <= 12; m++) months.push(year + '-' + (m < 10 ? '0' : '') + m);
+    return monthlyTotals(allTxs, months);
+  }
+
+  /* 資料裡出現過的年份 (新到舊) */
+  function yearsOf(allTxs) {
+    var set = {};
+    allTxs.forEach(function (t) { set[t.date.slice(0, 4)] = true; });
+    return Object.keys(set).sort().reverse();
+  }
+
   /* 百分比 (一位小數的數字), total 為 0 時回 0, 不產生 NaN */
   function pctOf(part, total) {
     if (total === 0n) return 0;
@@ -79,6 +93,8 @@
     daysInMonth: daysInMonth,
     dailySeries: dailySeries,
     monthlyTotals: monthlyTotals,
+    monthlyTotalsOfYear: monthlyTotalsOfYear,
+    yearsOf: yearsOf,
     pctOf: pctOf,
     formatShort: formatShort
   };
