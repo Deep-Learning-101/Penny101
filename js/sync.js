@@ -31,6 +31,7 @@
       connected: false,
       needsReconnect: false,
       pendingAuth: false,
+      loginHint: '',
       isPrimary: false,
       dirty: false,
       deviceId: '',
@@ -43,7 +44,7 @@
     function status() {
       return {
         configured: st.configured, connected: st.connected,
-        needsReconnect: st.needsReconnect, pendingAuth: st.pendingAuth, isPrimary: st.isPrimary,
+        needsReconnect: st.needsReconnect, pendingAuth: st.pendingAuth, loginHint: st.loginHint, isPrimary: st.isPrimary,
         dirty: st.dirty, lastSyncAt: st.lastSyncAt,
         lastOriginPrimary: st.lastOriginPrimary, note: st.note,
         gisLoaded: gisAvailable()
@@ -63,7 +64,8 @@
         deps.setMeta('syncLastAt', st.lastSyncAt),
         deps.setMeta('syncLastOriginPrimary', st.lastOriginPrimary),
         deps.setMeta('syncDirty', st.dirty),
-        deps.setMeta('syncBaseUpdatedAt', st.baseUpdatedAt)
+        deps.setMeta('syncBaseUpdatedAt', st.baseUpdatedAt),
+        deps.setMeta('syncLoginHint', st.loginHint)
       ]);
     }
     function init() {
@@ -71,7 +73,7 @@
         deps.getMeta('syncDeviceId', ''), deps.getMeta('syncIsPrimary', false),
         deps.getMeta('syncConnected', false), deps.getMeta('syncLastAt', ''),
         deps.getMeta('syncLastOriginPrimary', false), deps.getMeta('syncDirty', false),
-        deps.getMeta('syncBaseUpdatedAt', '')
+        deps.getMeta('syncBaseUpdatedAt', ''), deps.getMeta('syncLoginHint', '')
       ]).then(function (r) {
         st.deviceId = r[0] || '';
         if (!st.deviceId) {
@@ -83,14 +85,17 @@
         st.lastOriginPrimary = !!r[4];
         st.dirty = !!r[5];
         st.baseUpdatedAt = r[6] || '';
+        st.loginHint = r[7] || '';
         return saveMeta();
       }).then(function () { emit(); return status(); });
     }
 
     // ---------- Google 授權 (GIS token client) ----------
-    /* 只有使用者主動點「連接/重新連接」時才能跳 Google 授權畫面。
+    /* 只有使用者主動點「連接/重新連接/立即同步」時才能跳 Google 授權畫面。
        App 啟動、記帳後自動上傳、網路恢復等背景同步一律用 prompt:'none':
-       能無聲取得 token 就同步, 不能就標記 needsReconnect, 絕不打斷使用者。 */
+       能無聲取得 token 就同步, 不能就標記 pendingAuth, 絕不打斷使用者。
+       無聲授權帶 login_hint (連接時記下的帳號 email): 手機上同時登入多個
+       Google 帳號時, 沒有 hint 的無聲請求常因無法自動選帳號而失敗。 */
     function ensureToken(interactive) {
       if (token && Date.now() < tokenExp - 60000) return Promise.resolve(token);
       if (!gisAvailable()) {
@@ -101,12 +106,14 @@
         var client = global.google.accounts.oauth2.initTokenClient({
           client_id: clientId,
           scope: SCOPE,
+          login_hint: st.loginHint || undefined,
           callback: function (resp) {
             if (resp && resp.access_token) {
               token = resp.access_token;
               tokenExp = Date.now() + (Number(resp.expires_in) || 3600) * 1000;
               st.needsReconnect = false;
               st.pendingAuth = false;
+              if (!st.loginHint) refreshLoginHint();
               resolve(token);
             } else {
               var err = new Error('Google 授權失敗'); err.code = 'AUTH';
@@ -121,6 +128,21 @@
         });
         client.requestAccessToken({ prompt: interactive ? 'consent' : 'none' });
       });
+    }
+
+    /* 用 Drive about.get 拿目前授權帳號的 email 存起來, 當之後無聲授權的 login_hint。
+       失敗就安靜放棄 (下次拿到 token 再試), 不影響同步本身。 */
+    function refreshLoginHint() {
+      if (st.loginHint || !token) return Promise.resolve(false);
+      return apiFetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)')
+        .then(function (res) { return res.json(); })
+        .then(function (j) {
+          var email = j && j.user && j.user.emailAddress;
+          if (!email) return false;
+          st.loginHint = email;
+          return saveMeta().then(function () { emit(); return true; });
+        })
+        .catch(function () { return false; });
     }
 
     // ---------- Drive API ----------
@@ -356,6 +378,7 @@
       st.connected = false;
       st.pendingAuth = false;
       st.needsReconnect = false;
+      st.loginHint = '';
       token = null; tokenExp = 0;
       if (timer) { clearTimeout(timer); timer = null; }
       return saveMeta().then(function () { emit(); return true; });

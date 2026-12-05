@@ -885,6 +885,7 @@
           ' · 上次來源 ' + (s.lastOriginPrimary ? '主要裝置' : '一般裝置');
       }
       if (s.dirty) text += ' · 有未同步的變更';
+      if (s.loginHint) text += ' · 帳號 ' + s.loginHint;
       if (s.pendingAuth) text += ' · 授權已過期 (約 1 小時)，按「立即同步」時會請你確認一次 Google 登入';
     }
     if (s.note && !s.configured) text = s.note;
